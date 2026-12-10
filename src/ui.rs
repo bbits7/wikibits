@@ -16,17 +16,27 @@ const ACCENT: Color = Color::Cyan;
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let [main, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    // A column that is put away (`[`, `]`) gives its room to the page.
     let side = (area.width / 5).clamp(22, 40);
+    let room = |hidden: bool| if hidden { 0 } else { side };
     let [tree, content, related] = Layout::horizontal([
-        Constraint::Length(side),
+        Constraint::Length(room(app.hide_tree)),
         Constraint::Min(20),
-        Constraint::Length(side),
+        Constraint::Length(room(app.hide_related)),
     ])
     .areas(main);
 
-    draw_tree(f, app, tree);
+    if app.hide_tree {
+        app.rects.tree = Rect::default();
+    } else {
+        draw_tree(f, app, tree);
+    }
     draw_content(f, app, content);
-    draw_related(f, app, related);
+    if app.hide_related {
+        app.rects.related = Rect::default();
+    } else {
+        draw_related(f, app, related);
+    }
     draw_status(f, app, status);
     if app.search.is_some() {
         draw_search(f, app, main);
@@ -916,11 +926,16 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
             "Select: arrows move  Shift+arrows extend  y copy  Esc done"
         }
         _ if app.select.is_some() => "Selected: y copy  Esc clear",
-        Focus::Tree => "j/k move  Enter open  h/l fold  Tab pane  b back  ? help  q quit",
-        Focus::Content => {
-            "j/k h/l scroll  n/p link  Enter follow  x tick  v source  Tab pane  b back  ? help  q quit"
+        // The newest hint is last: it is the first the page's path covers on a narrow window.
+        Focus::Tree => {
+            "j/k move  Enter open  h/l fold  Tab pane  b back  ? help  q quit  [ ] columns"
         }
-        Focus::Related => "j/k move  Enter open  h/l fold  Tab pane  b back  ? help  q quit",
+        Focus::Content => {
+            "j/k h/l scroll  n/p link  Enter follow  x tick  v source  Tab pane  b back  ? help  q quit  [ ] columns"
+        }
+        Focus::Related => {
+            "j/k move  Enter open  h/l fold  Tab pane  b back  ? help  q quit  [ ] columns"
+        }
     };
     let left = if app.status.is_empty() {
         Span::styled(hints, Style::new().add_modifier(Modifier::DIM))
@@ -948,6 +963,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("Everywhere", ""),
         ("Tab / Shift-Tab", "next / previous column"),
         ("1 2 3", "focus pages / page / related"),
+        ("[  ]", "put away / bring back the pages / related column"),
         ("b  Backspace", "back"),
         ("f", "forward"),
         ("H", "home page"),

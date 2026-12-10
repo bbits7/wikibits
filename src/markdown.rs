@@ -23,6 +23,10 @@ pub struct Rendered {
     pub tasks: Vec<TaskSlot>,
     /// Hidden anchors (`{#name}`), each with the line it marks.
     pub anchors: Vec<(String, usize)>,
+    /// For each line, where in the Markdown it comes from (a byte offset, never falling from
+    /// one line to the next). The same page drawn at another width has other lines from the
+    /// same places, which is how the reader's place is kept when the width changes.
+    pub sources: Vec<usize>,
 }
 
 pub struct Heading {
@@ -125,6 +129,8 @@ pub fn render(markdown: &str, width: u16, height: u16, ctx: &mut dyn Context) ->
         held: None,
         block_start: 0,
         block_blank: false,
+        source: 0,
+        sources: Vec::new(),
     };
     r.start_line();
     // `[[page|label]]` keeps its pipe out of the table parser; source ranges (task boxes)
@@ -141,6 +147,7 @@ pub fn render(markdown: &str, width: u16, height: u16, ctx: &mut dyn Context) ->
     while r.lines.last().is_some_and(|l| l.width() == 0) {
         r.lines.pop();
     }
+    r.note_sources();
     Rendered {
         lines: r.lines,
         links: r.links,
@@ -149,6 +156,7 @@ pub fn render(markdown: &str, width: u16, height: u16, ctx: &mut dyn Context) ->
         headings: r.headings,
         tasks: r.tasks,
         anchors: r.anchors,
+        sources: r.sources,
     }
 }
 
@@ -158,9 +166,10 @@ pub fn render_raw(text: &str, width: u16) -> Rendered {
     use unicode_width::UnicodeWidthChar;
     let width = width.max(10) as usize;
     let mut lines = Vec::new();
+    let mut sources = Vec::new();
     let mut headings = Vec::new();
     let mut in_fence = false;
-    for source in text.lines() {
+    for (number, source) in text.lines().enumerate() {
         let trimmed = source.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
@@ -184,6 +193,8 @@ pub fn render_raw(text: &str, width: u16) -> Rendered {
             used += w;
         }
         lines.push(Line::raw(line));
+        // Here a line's place is the number of the source line it is (part of).
+        sources.resize(lines.len(), number);
     }
     Rendered {
         lines,
@@ -193,6 +204,7 @@ pub fn render_raw(text: &str, width: u16) -> Rendered {
         headings,
         tasks: Vec::new(),
         anchors: Vec::new(),
+        sources,
     }
 }
 
@@ -347,6 +359,10 @@ struct Renderer<'a> {
     /// back so the page does not get a double gap).
     block_start: usize,
     block_blank: bool,
+    /// Where in the Markdown the event being drawn starts (the furthest so far), and that
+    /// place for each line written: see `Rendered::sources`.
+    source: usize,
+    sources: Vec<usize>,
 }
 
 pub const PAGE_LINK: Style = Style::new()
@@ -666,11 +682,13 @@ impl Renderer<'_> {
     fn end_diagram(&mut self, source: &str) {
         self.finish_line();
         let (marked, links) = self.mark_diagram_links(source);
-        match crate::diabits::render(&marked) {
+        // Its labels wrap when it would be wider than the room left on the page.
+        let room = self.width.saturating_sub(self.prefix_width());
+        match crate::diabits::render(&marked, Some(room)) {
             Ok(lines) => {
-                let mut indices: Vec<Option<usize>> = vec![None; links.len()];
+                let mut drawn: Vec<(Option<usize>, usize)> = vec![(None, 0); links.len()];
                 for line in lines {
-                    self.diagram_line(&line, &links, &mut indices);
+                    self.diagram_line(&line, &links, &mut drawn);
                     self.newline();
                 }
             }
@@ -689,13 +707,15 @@ impl Renderer<'_> {
 
     /// Each `[[page]]` / `[[page|label]]` in a diagram's source is replaced by a run of one
     /// private-use character (a different one per link) as wide as the text it shows, so
-    /// the diagram is laid out around the text without ever parsing it. Returns the marked
-    /// source and, per link, its text and target; `diagram_line` swaps the runs back.
+    /// the diagram is laid out around the text without ever parsing it. The spaces between
+    /// the words of that text stay spaces: a label can wrap inside a link. Returns the
+    /// marked source and, per link, its text and target; `diagram_line` swaps the runs back.
     #[allow(clippy::type_complexity)]
     fn mark_diagram_links(
         &self,
         source: &str,
     ) -> (String, Vec<(String, LinkTarget, Option<String>)>) {
+        use unicode_width::UnicodeWidthChar;
         let mut out = String::with_capacity(source.len());
         let mut links = Vec::new();
         let mut rest = source;
@@ -717,7 +737,20 @@ impl Renderer<'_> {
                     (None, _) => raw.to_string(),
                 };
                 let mark = char::from_u32(DIAGRAM_LINK_MARK + links.len() as u32).unwrap();
-                out.extend(std::iter::repeat_n(mark, text.width().max(1)));
+                let words: Vec<&str> = text.split_whitespace().collect();
+                let text = if words.is_empty() {
+                    out.extend(std::iter::repeat_n(mark, text.width().max(1)));
+                    text
+                } else {
+                    for (i, word) in words.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        let columns: usize = word.chars().filter_map(|c| c.width()).sum();
+                        out.extend(std::iter::repeat_n(mark, columns));
+                    }
+                    words.join(" ")
+                };
                 links.push((text, target, link_anchor(raw)));
                 rest = &inner[close + 2..];
             } else {
@@ -730,13 +763,16 @@ impl Renderer<'_> {
     }
 
     /// One drawn line of a diagram: the drawing itself, with each run of a link's marker
-    /// written as that link's text.
+    /// written as the words of that link's text it stands for. A link wrapped over several
+    /// rows of its shape is one link in several pieces; `drawn` keeps, per link, its index
+    /// once it has one and how much of its text is written.
     fn diagram_line(
         &mut self,
         line: &str,
         links: &[(String, LinkTarget, Option<String>)],
-        indices: &mut [Option<usize>],
+        drawn: &mut [(Option<usize>, usize)],
     ) {
+        use unicode_width::UnicodeWidthChar;
         let mut plain = String::new();
         let mut chars = line.chars().peekable();
         while let Some(c) = chars.next() {
@@ -745,13 +781,23 @@ impl Renderer<'_> {
                 plain.push(c);
                 continue;
             }
-            while chars.peek() == Some(&c) {
+            // The columns of marker in this piece: its words, and the spaces between them.
+            let mut columns = 1usize;
+            loop {
+                while chars.peek() == Some(&c) {
+                    chars.next();
+                    columns += 1;
+                }
+                let mut ahead = chars.clone();
+                if ahead.next() != Some(' ') || ahead.next() != Some(c) {
+                    break;
+                }
                 chars.next();
             }
             self.emit(&plain, DIAGRAM, None);
             plain.clear();
             let (text, target, anchor) = &links[k];
-            let index = *indices[k].get_or_insert_with(|| {
+            let index = *drawn[k].0.get_or_insert_with(|| {
                 self.links.push(Link {
                     target: target.clone(),
                     anchor: anchor.clone(),
@@ -760,7 +806,23 @@ impl Renderer<'_> {
                 self.items.push(Item::Link(self.links.len() - 1));
                 self.links.len() - 1
             });
-            self.emit(text, Self::link_style(target), Some(index));
+            // That many columns of the text from where the last piece ended, with the
+            // spaces among them (the one a break fell on is passed over).
+            let rest = text[drawn[k].1..].trim_start();
+            let start = text.len() - rest.len();
+            let mut end = rest.len();
+            for (i, ch) in rest.char_indices() {
+                let width = ch.width().unwrap_or(0);
+                if columns == 0 && (width > 0 || ch.is_whitespace()) {
+                    end = i;
+                    break;
+                }
+                if !ch.is_whitespace() {
+                    columns = columns.saturating_sub(width);
+                }
+            }
+            drawn[k].1 = start + end;
+            self.emit(&rest[..end], Self::link_style(target), Some(index));
         }
         self.emit(&plain, DIAGRAM, None);
         self.at_line_start = false;
@@ -1377,7 +1439,14 @@ impl Renderer<'_> {
         }
     }
 
+    /// The lines written since the last call come from the event drawn since then.
+    fn note_sources(&mut self) {
+        self.sources.resize(self.lines.len(), self.source);
+    }
+
     fn event(&mut self, event: Event, range: std::ops::Range<usize>) {
+        self.note_sources();
+        self.source = self.source.max(range.start);
         if !matches!(event, Event::Text(_))
             && let Some(held) = self.held.take()
         {
@@ -1917,6 +1986,59 @@ mod tests {
         let (line, span) = r.links[0].spans[0];
         assert_eq!(r.lines[line].spans[span].content, "Page B");
         assert_eq!(r.items.len(), 3);
+    }
+
+    #[test]
+    fn every_line_knows_where_in_the_source_it_comes_from() {
+        let src = "# Title\n\nSome *words* and [[a/b]] that go on for long enough to wrap over lines.\n\n\
+                   - one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```diaBits\na[One]\nb[Two]\na --> b\n```\n\nThe end.";
+        for width in [20, 40, 80] {
+            let r = render(src, width, 40, &mut Ctx);
+            assert_eq!(r.sources.len(), r.lines.len());
+            assert!(r.sources.is_sorted());
+            // Each block is its own place: the diagram's lines share one, after the table's.
+            let line = |needle: &str| text(&r).iter().position(|l| l.contains(needle)).unwrap();
+            assert!(r.sources[line("┌─────┐")] > r.sources[line("1")]);
+            assert_eq!(r.sources[line("┌─────┐")], r.sources[line("│ Two │")]);
+            assert!(r.sources[line("The end.")] > r.sources[line("│ Two │")]);
+        }
+        let raw = render_raw(src, 20);
+        assert_eq!(raw.sources.len(), raw.lines.len());
+        assert!(raw.sources.is_sorted());
+    }
+
+    #[test]
+    fn a_link_in_a_diagram_wraps_with_its_label() {
+        let src =
+            "```diaBits\na[Before you start read [[a/b|the whole of the other page]] twice]\n```";
+        // Wide enough, the label is one line and the link one piece.
+        let wide = render(src, 80, 40, &mut Ctx);
+        assert_eq!(
+            text(&wide)[1],
+            "│ Before you start read the whole of the other page twice │"
+        );
+        assert_eq!(wide.links[0].spans.len(), 1);
+        // On a narrow page the label breaks inside the link: one link, a piece on each row.
+        let r = render(src, 30, 40, &mut Ctx);
+        let lines = text(&r);
+        assert_eq!(
+            lines,
+            vec![
+                "┌──────────────────────┐",
+                "│   Before you start   │",
+                "│  read the whole of   │",
+                "│ the other page twice │",
+                "└──────────────────────┘",
+            ]
+        );
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(r.items.len(), 1);
+        let pieces: Vec<&str> = r.links[0]
+            .spans
+            .iter()
+            .map(|&(line, span)| r.lines[line].spans[span].content.as_ref())
+            .collect();
+        assert_eq!(pieces, vec!["the whole of", "the other page"]);
     }
 
     #[test]

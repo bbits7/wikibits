@@ -49,6 +49,7 @@ press `Enter` to see it full size:
 | Key | Action |
 |-----|--------|
 | `Tab` | move between the three columns |
+| `[` / `]` | put away or bring back the left / right column, for a wide table or diagram |
 | `j` / `k` | move or scroll |
 | `n` / `p` | select the next / previous link, image or task |
 | `Enter` | open the selected page, link or image; tick a task |

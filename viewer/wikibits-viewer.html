@@ -461,6 +461,9 @@ const diaBits = (() => {
   // Columns a tree's child sits to the right of its parent, and the column of the trunk
   // down from a parent, from the parent's left edge.
   const TREE_INDENT = 5, TREE_TRUNK = 2;
+  // Columns of text a label is never wrapped below, so that a shape stays wide enough to
+  // read. A word longer than this is not split either.
+  const WRAP_FLOOR = 12;
 
   function charWidth(cp) {
     if ((cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0xfe00 && cp <= 0xfe0f)) return 0;
@@ -623,9 +626,42 @@ const diaBits = (() => {
     return { nodes, edges, pinned, rows, explicit };
   }
 
+  // Columns a shape's outline and the space inside it add to its label.
+  const outline = (shape) => (shape === "diamond" ? 6 : 4);
+
   // Columns a shape takes for its label: its widest line plus the outline.
-  const shapeWidth = (shape, label) =>
-    Math.max(0, ...labelLines(label).map(width)) + (shape === "diamond" ? 6 : 4);
+  const shapeWidth = (shape, label) => Math.max(0, ...labelLines(label).map(width)) + outline(shape);
+
+  // A label with each of its lines that is wider than `limit` columns broken at its spaces
+  // into lines that fit. A word is never split: one wider than the limit sets the width
+  // instead. The lines are then evened out, as narrow as they go without adding a line, so a
+  // label that just misses the limit is not left with one word on its last line.
+  function wrap(label, limit) {
+    const out = [];
+    for (const line of labelLines(label)) {
+      if (width(line) <= limit) { out.push(line); continue; }
+      const words = line.split(/\s+/).filter(Boolean);
+      const longest = Math.max(0, ...words.map(width));
+      const count = fill(words, Math.max(limit, longest)).length;
+      // Their columns, less the spaces the breaks take, shared between the lines.
+      const columns = words.reduce((sum, w) => sum + width(w), 0) + words.length - count;
+      let w = Math.max(longest, Math.ceil(columns / count));
+      while (fill(words, w).length > count) w++;
+      out.push(...fill(words, w));
+    }
+    return out.join("\\n");
+  }
+
+  // Words put on lines of at most `limit` columns, as many to a line as fit.
+  function fill(words, limit) {
+    const lines = [];
+    for (const word of words) {
+      const last = lines.length - 1;
+      if (last >= 0 && width(lines[last]) + 1 + width(word) <= limit) lines[last] += " " + word;
+      else lines.push(word);
+    }
+    return lines;
+  }
 
   // ----- layout -----
   function layout(d) {
@@ -671,6 +707,18 @@ const diaBits = (() => {
         for (let c = c0; c < c1; c++) widths[c] += each;
       }
     });
+    // A labelled line along a row whose shapes have empty columns between them: its label
+    // needs what lies between those columns, and their first gap widens when that is short.
+    for (const e of d.edges) {
+      const a = d.nodes[e.from], b = d.nodes[e.to];
+      if (e.label == null || a.row !== b.row || !neighbours(d, e.from, e.to)) continue;
+      const c1 = Math.min(d.span[e.from][1], d.span[e.to][1]);
+      const c2 = Math.max(d.span[e.from][0], d.span[e.to][0]);
+      if (c1 < c2) {
+        const room = sum(widths.slice(c1, c2)) + sum(gaps.slice(c1 - 1, c2));
+        gaps[c1 - 1] += Math.max(0, width(e.label) + 2 - room);
+      }
+    }
     // Place the shapes, margin columns in: by centre, not by left edge, so shapes of
     // different widths in one column share one centre. Also notes where each gap starts.
     const place = (margin) => {
@@ -690,14 +738,37 @@ const diaBits = (() => {
       }
       d.gaps[columns].x = starts[columns - 1] + widths[columns - 1];
     };
-    d.gaps = Array.from({ length: columns + 1 }, () => ({ channels: 0, label: 0, x: 0, width: 0, lead: 0 }));
+    d.gaps = Array.from({ length: columns + 1 }, () => ({ channels: 0, label: 0, x: 0, width: 0, lead: 0, trail: 0 }));
     for (let g = 1; g < columns; g++) d.gaps[g].lead = leads[g - 1];
     place(0);
     // With the shapes in place, decide how each line runs, then make room for the channels:
     // the gaps they use widen, and the shapes move right of the channels on the left.
-    d.through = d.edges.map((_, e) => goesThrough(d, e));
-    d.elbow = d.edges.map(() => false);
-    for (let e = 0; e < d.edges.length; e++) d.elbow[e] = takesElbow(d, e);
+    planTrunks(d);
+    // The label of a tree's branch sits over its arm, beside the trunk: the gap it runs into
+    // keeps those columns clear of channels, and widens until the label ends short of the
+    // shape the branch goes to.
+    const grow = new Array(Math.max(0, columns - 1)).fill(0);
+    for (let e = 0; e < d.edges.length; e++) {
+      const label = d.edges[e].label;
+      if (label == null || !d.fan[e]) continue;
+      const [u, l] = vertical(d, e);
+      const x = center(d.nodes[u]), lower = d.nodes[l];
+      if (x < center(lower)) {
+        // The first column past the label and a space after it.
+        const end = x + 3 + width(label);
+        const g = d.span[u][1];
+        d.gaps[g].lead = Math.max(d.gaps[g].lead, end - d.gaps[g].x);
+        grow[g - 1] = Math.max(grow[g - 1], end - lower.x);
+      } else {
+        // How far left of the trunk the label and a space before it start.
+        const reach = 2 + width(label);
+        const g = d.span[u][0];
+        const gapEnd = d.gaps[g].x + d.gaps[g].width;
+        d.gaps[g].trail = Math.max(d.gaps[g].trail, gapEnd + reach - x);
+        grow[g - 1] = Math.max(grow[g - 1], lower.x + lower.w + reach - x);
+      }
+    }
+    grow.forEach((more, c) => { gaps[c] += more; });
     channelPlan(d);
     // Lines with a chosen side are routed once everything else is drawn; they get room of
     // their own beside and between the shapes they leave or enter.
@@ -780,9 +851,11 @@ const diaBits = (() => {
 
   // Whether an edge that skips rows is drawn straight down instead of round a channel: its
   // ends sit in the same columns, no shape on the rows between touches those columns, and
-  // no line drawn between those rows crosses or shares the column.
+  // no line drawn between those rows crosses or shares the column. The elbows from its own
+  // upper shape are the exception: they branch off the column, which is then the trunk of a
+  // tree, when they agree with it on whether an arrow head points up into the shape.
   function goesThrough(d, e) {
-    const [u, l] = vertical(d, e);
+    const [u, l, au] = vertical(d, e);
     const ru = d.nodes[u].row, rl = d.nodes[l].row;
     if (rl <= ru + 1 || d.span[u][0] !== d.span[l][0] || d.span[u][1] !== d.span[l][1]) return false;
     const [c0, c1] = d.span[u];
@@ -790,29 +863,35 @@ const diaBits = (() => {
     if (d.nodes.some((n, m) => n.row > ru && n.row < rl && d.span[m][0] < c1 && c0 < d.span[m][1])) return false;
     return !d.edges.some((_, f) => {
       if (f === e) return false;
-      const [fu, fl] = vertical(d, f);
+      const [fu, fl, fau] = vertical(d, f);
       const ra = d.nodes[fu].row, rb = d.nodes[fl].row;
+      const [lo, hi] = edgeExtent(d, f);
+      // A branch off this column, or the arm of another shape's elbow across it.
+      if (d.elbow[f]) return fu === u ? fau !== au : ru < rb && rb < rl && lo <= x && x <= hi;
       let between;
       if (rb > ra + 1) between = false; // skipping lines run through their own column or down a channel
-      else if (ra < rb) between = ru <= ra && rb <= rl;
+      // On the bus between its rows, unless it is sure of a channel instead.
+      else if (ra < rb) between = ru <= ra && rb <= rl && !leavesTheBus(d, f);
       else if (neighbours(d, fu, fl)) between = ru < ra && ra < rl;
       else between = ru <= ra && ra < rl; // a loop under row ra lives in the region below it
-      const [lo, hi] = edgeExtent(d, f);
       return between && lo <= x && x <= hi;
     });
   }
 
-  // Whether an edge that skips rows is drawn as an elbow instead of round a channel: straight
-  // down from the upper shape through its own empty column, then along the lower shape's row
-  // into its side. The column holds no shape on the rows between or on the lower row, no
-  // shape on the lower row sits between the column and the lower shape, and no other line
-  // crosses the column or the arm: a bus or loop between the rows, a line along a row, or a
-  // line down the same column (through or elbow, which are decided in written order).
+  // Whether an edge to a lower row can be drawn as an elbow instead of round a channel or on
+  // a bus: straight down from the upper shape through its own empty column, then along the
+  // lower shape's row into its side. The column holds no shape on the rows between or on the
+  // lower row, no shape on the lower row sits between the column and the lower shape, and no
+  // other line crosses the column or the arm: a bus or loop between the rows, a line along a
+  // row, or a line down another column (through or elbow, which are decided before it).
+  // Elbows from the same shape share its column, as the branches of a tree, and so does a
+  // line from that shape straight down the column, when they agree on whether an arrow head
+  // points up into the shape.
   function takesElbow(d, e) {
-    const [u, l] = vertical(d, e);
+    const [u, l, au] = vertical(d, e);
     const ru = d.nodes[u].row, rl = d.nodes[l].row;
     const [c0, c1] = d.span[u], [l0, l1] = d.span[l];
-    if (rl <= ru + 1 || (c0 < l1 && l0 < c1)) return false;
+    if (rl <= ru || (c0 < l1 && l0 < c1)) return false;
     const x = center(d.nodes[u]);
     // The arm runs right from the column into the lower shape's left side, or left.
     const left = c1 <= l0;
@@ -826,35 +905,85 @@ const diaBits = (() => {
     const arm = left ? [x, center(d.nodes[l])] : [center(d.nodes[l]), x];
     return !d.edges.some((_, f) => {
       if (f === e) return false;
-      const [fu, fl] = vertical(d, f);
+      const [fu, fl, fau] = vertical(d, f);
       const ra = d.nodes[fu].row, rb = d.nodes[fl].row;
       const [lo, hi] = edgeExtent(d, f);
+      const xf = center(d.nodes[fu]);
+      if (d.elbow[f]) {
+        // From the same shape, down the same column: a branch of the same tree, unless
+        // only one of the two points an arrow head up into the shape.
+        if (fu === u) return fau !== au;
+        // Down a column the arm crosses, or along a row across the column.
+        return (ra < rl && rl <= rb && arm[0] <= xf && xf <= arm[1])
+          || (ru < rb && rb <= rl && lo <= x && x <= hi);
+      }
       if (rb > ra + 1) {
-        if (!(d.through[f] || d.elbow[f])) return false; // channels run down the gaps
-        // Down the same column from the same shape, down a column the arm crosses, or (an
-        // elbow) along a row across the column.
-        const xf = center(d.nodes[fu]);
-        return fu === u
-          || (ra < rl && rl <= rb && arm[0] <= xf && xf <= arm[1])
-          || (d.elbow[f] && ru < rb && rb <= rl && lo <= x && x <= hi);
+        // Channels run down the gaps.
+        if (!d.through[f]) return false;
+        // Straight down the same column: the trunk this elbow branches off, unless only
+        // one of the two points an arrow head up into the shape.
+        if (fu === u) return fau !== au;
+        // Straight down a column the arm crosses.
+        return ra < rl && rl <= rb && arm[0] <= xf && xf <= arm[1];
       }
       let between;
-      if (ra < rb) between = ru <= ra && rb <= rl;
+      // On the bus between its rows, unless it is sure of a channel instead.
+      if (ra < rb) between = ru <= ra && rb <= rl && !leavesTheBus(d, f);
       else if (neighbours(d, fu, fl)) between = ru < ra && ra <= rl;
       else between = ru <= ra && ra < rl; // a loop under row ra lives in the region below it
       return between && lo <= x && x <= hi;
     });
   }
 
+  // Decide which lines run straight down or as an elbow. A line that skips rows runs straight
+  // down its column when its shapes line up (see goesThrough), and otherwise takes an elbow
+  // when it can (see takesElbow). Several from one shape share its column like the branches
+  // of a tree: a trunk down the column, on into the shape under it if a line goes there, with
+  // an elbow off it to each shape beside it. A line to the very next row is drawn on a bus as
+  // a rule; it joins a tree when a line from the same shape that skips rows runs down that
+  // column, so every branch out of the shape leaves the one trunk. Lines without an arrow
+  // head into their upper shape are decided first, then the lines that point back up, each
+  // lot in written order: the branches out of a shape come before the lines returning to it.
+  function planTrunks(d) {
+    const count = d.edges.length;
+    d.elbow = new Array(count).fill(false);
+    d.through = d.edges.map((_, e) => goesThrough(d, e));
+    const order = d.edges.map((_, e) => e);
+    order.sort((a, b) => Number(vertical(d, a)[2]) - Number(vertical(d, b)[2]));
+    for (const e of order) {
+      const [u, , au] = vertical(d, e);
+      const [ru, rl] = edgeRows(d, e);
+      if (rl <= ru + 1 || d.through[e]) continue;
+      // The lines from the same shape to the next row that would branch off its column.
+      const joiners = [];
+      for (let f = 0; f < count; f++) {
+        const [fu, , fau] = vertical(d, f);
+        const [ra, rb] = edgeRows(d, f);
+        if (fu === u && fau === au && rb === ra + 1 && !d.elbow[f]) joiners.push(f);
+      }
+      for (const f of joiners) d.elbow[f] = true;
+      for (const f of joiners) d.elbow[f] = takesElbow(d, f);
+      // One that cannot branch stays on its bus, which crosses the column.
+      d.through[e] = goesThrough(d, e);
+      d.elbow[e] = !d.through[e] && takesElbow(d, e);
+      if (!d.through[e] && !d.elbow[e]) for (const f of joiners) d.elbow[f] = false;
+    }
+    d.fan = d.edges.map((_, e) => {
+      const u = vertical(d, e)[0];
+      return d.elbow[e] && d.edges.some((_, f) => f !== e && (d.elbow[f] || d.through[f]) && vertical(d, f)[0] === u);
+    });
+  }
+
   // Columns a gap needs for its channels: outside the shapes a channel sits two columns out
   // from them, with its label beyond it (on the left, before it); between columns a channel
-  // keeps a column clear on each side, after the room kept for labels along the rows.
+  // keeps a column clear on each side, after the room kept for labels along the rows and
+  // before the room kept for the labels of branches that run left.
   function gapWidth(gap, g, columns) {
     if (gap.channels === 0) return 0;
     const more = (gap.channels - 1) * (3 + gap.label);
     if (g === 0) return 3 + more + (gap.label > 0 ? gap.label + 2 : 0);
     if (g === columns) return 3 + more + gap.label;
-    return gap.lead + 4 + more + (gap.label > 0 ? gap.label + 1 : 0);
+    return gap.lead + 4 + more + (gap.label > 0 ? gap.label + 1 : 0) + gap.trail;
   }
 
   // The column a route's channel runs down.
@@ -883,10 +1012,40 @@ const diaBits = (() => {
     return last + (loops ? 1 : 0);
   }
 
+  // The shapes in the way of edge e taking a channel in gap g: those it would cross along
+  // the rows of its two shapes to reach the gap, and those on the rows between that span the
+  // gap. A gap inside the columns of one of its own shapes counts as a hundred.
+  function gapBlocks(d, e, g) {
+    // Shapes crossed along its row to reach gap g from shape n.
+    const armBlocks = (n) => {
+      const [c0, c1] = d.span[n];
+      if (c0 < g && g < c1) return 100;
+      return d.rows[d.nodes[n].row].filter((m) => m !== n).filter((m) => {
+        const [m0, m1] = d.span[m];
+        return g <= c0 ? m0 < c0 && m1 > g : m1 > c1 && m0 < g;
+      }).length;
+    };
+    const [u, l] = vertical(d, e);
+    const [ru, rl] = edgeRows(d, e);
+    // Shapes on the rows between the ends of e that span gap g.
+    const dropBlocks = d.nodes.filter((n, m) => n.row > ru && n.row < rl && d.span[m][0] < g && g < d.span[m][1]).length;
+    return armBlocks(u) + armBlocks(l) + dropBlocks;
+  }
+
+  // Whether a line between neighbouring rows is sure to leave their bus for a channel: it
+  // points back up without lining up (see wantsChannel) and some gap is clear for it.
+  function leavesTheBus(d, e) {
+    const [u, l, au] = vertical(d, e);
+    if (!au || d.nodes[l].row !== d.nodes[u].row + 1 || center(d.nodes[u]) === center(d.nodes[l])) return false;
+    for (let g = 0; g <= d.columns; g++) if (gapBlocks(d, e, g) === 0) return true;
+    return false;
+  }
+
   // Plan the lines that run down channels. A line may use a gap it can reach from both its
   // shapes along their rows without crossing another shape, and that no shape on the rows
   // between spans. Among those it takes the gap where it crosses the fewest lines (lines
-  // placed before it, lines along the rows it passes, buses between them), the rightmost
+  // placed before it, lines along the rows it passes, buses between them, the trunks its
+  // arms would pass on the way to the gap), the rightmost
   // when it makes no difference; the longest lines pick first so the shorter ones nest
   // around them. In a gap it takes the innermost channel no line sharing any of its rows is
   // using, so lines that share no rows share a channel. When no gap is clear a skipping line
@@ -900,21 +1059,7 @@ const diaBits = (() => {
     const overlaps = (e, f) => { const [a, b] = edgeRows(d, e), [c, dd] = edgeRows(d, f); return !(b < c || dd < a); };
     // Whether edge e has an arrow head at shape n.
     const headed = (e, n) => { const [u, l, au, al] = vertical(d, e); return (u === n && au) || (l === n && al); };
-    // Shapes crossed along its row to reach gap g from shape n.
-    const armBlocks = (n, g) => {
-      const [c0, c1] = d.span[n];
-      if (c0 < g && g < c1) return 100;
-      return d.rows[d.nodes[n].row].filter((m) => m !== n).filter((m) => {
-        const [m0, m1] = d.span[m];
-        return g <= c0 ? m0 < c0 && m1 > g : m1 > c1 && m0 < g;
-      }).length;
-    };
-    // Shapes on the rows between the ends of e that span gap g.
-    const dropBlocks = (e, g) => {
-      const [ru, rl] = edgeRows(d, e);
-      return d.nodes.filter((n, m) => n.row > ru && n.row < rl && d.span[m][0] < g && g < d.span[m][1]).length;
-    };
-    const blocks = (e, g) => { const [u, l] = vertical(d, e); return armBlocks(u, g) + armBlocks(l, g) + dropBlocks(e, g); };
+    const blocks = (e, g) => gapBlocks(d, e, g);
     // Lines not routed through channels that a channel in gap g between the rows of e
     // would cross: a line along a row between them (2), or along one of its own rows,
     // which it joins instead (1); a bus or a loop between two rows in its range (2); an
@@ -935,18 +1080,38 @@ const diaBits = (() => {
           if (d.span[left][1] <= g && g <= d.span[right][0]) return ra === ru || ra === rl ? 1 : 2;
           return 0;
         }
+        if (d.elbow[f]) {
+          // An elbow's arm runs along row rb from its column to its shape.
+          const [lo, hi] = edgeExtent(d, f), x = d.gaps[g].x;
+          if (!(ru <= rb && rb <= rl && lo < x && x <= hi)) return 0;
+          return rb === ru || rb === rl ? 1 : 2;
+        }
         if (rb === ra + 1 && ru <= ra && rb <= rl && !wantsChannel(d, f)) {
           const [lo, hi] = edgeExtent(d, f), x = d.gaps[g].x;
           return lo < x && x <= hi ? 2 : 0;
         }
-        if (d.elbow[f] && ru <= rb && rb <= rl) {
-          // An elbow's arm runs along row rb from its column to its shape.
-          const [lo, hi] = edgeExtent(d, f), x = d.gaps[g].x;
-          if (!(lo < x && x <= hi)) return 0;
-          return rb === ru || rb === rl ? 1 : 2;
-        }
         return 0;
       }));
+    };
+    // The trunks: the columns of a shape, its row, and the lowest row reached by the lines
+    // that run straight down or as elbows from it.
+    const trunks = [];
+    d.nodes.forEach((node, n) => {
+      let bottom = -1;
+      d.edges.forEach((_, f) => {
+        if ((d.through[f] || d.elbow[f]) && vertical(d, f)[0] === n) bottom = Math.max(bottom, edgeRows(d, f)[1]);
+      });
+      if (bottom >= 0) trunks.push([d.span[n], node.row, bottom]);
+    });
+    // Trunks the arms of e would cross on the way from its shapes to gap g (2 each).
+    const trunkCrossings = (e, g) => {
+      const [u, l] = vertical(d, e);
+      const crossed = (n) => {
+        const [c0, c1] = d.span[n], row = d.nodes[n].row;
+        return trunks.filter(([[t0, t1], top, bottom]) =>
+          top < row && row < bottom && ((g <= t0 && t1 <= c0) || (c1 <= t0 && t1 <= g))).length;
+      };
+      return 2 * (crossed(u) + crossed(l));
     };
     const side = [];
     for (let e = 0; e < d.edges.length; e++) if (wantsChannel(d, e)) side.push(e);
@@ -968,7 +1133,7 @@ const diaBits = (() => {
             (n === fu || n === fl) && gapLeftOf(d, n, g) === gapLeftOf(d, n, gf) && headed(e, n) !== headed(f, n)).length;
           placed += 2 * (gf === g && crosses(e, f) ? 1 : 0) + meets;
         });
-        return 100 * blocks(e, g) + placed + lineCrossings(e, g);
+        return 100 * blocks(e, g) + placed + lineCrossings(e, g) + trunkCrossings(e, g);
       };
       let best = null;
       for (let g = 0; g < gaps; g++) {
@@ -1027,15 +1192,15 @@ const diaBits = (() => {
   const sameRow = (d, e) => d.nodes[d.edges[e].from].row === d.nodes[d.edges[e].to].row;
 
   // Plan the edges between row r and row r + 1: the edges joining the rows that are not
-  // routed down a channel, and the loops under row r (a line along a row that skips a
-  // shape: down from both shapes and across).
+  // routed down a channel or drawn as a branch of a tree, and the loops under row r (a line
+  // along a row that skips a shape: down from both shapes and across).
   function regionPlan(d, r) {
     const routed = (e) => d.routes.some((route) => route.edge === e);
     const edges = [];
     for (let e = 0; e < d.edges.length; e++) {
       const [u, l] = vertical(d, e);
       const ru = d.nodes[u].row, rl = d.nodes[l].row;
-      if (ru === rl ? ru === r && !neighbours(d, u, l) : ru === r && rl === r + 1 && !routed(e)) edges.push(e);
+      if (ru === rl ? ru === r && !neighbours(d, u, l) : ru === r && rl === r + 1 && !routed(e) && !d.elbow[e]) edges.push(e);
     }
     // Union-find over the nodes the edges touch, so fan-outs and merges share a bus.
     const parent = new Map();
@@ -1091,10 +1256,11 @@ const diaBits = (() => {
       placed.push([level, lo, hi]);
     }
     // Lines passing straight through from further up end or start here too; an elbow
-    // starts here and carries its label beside it.
-    const endsHere = (e) => { const [ru, rl] = edgeRows(d, e); return rl === r + 1 && (ru === r || d.through[e]); };
+    // starts here and carries its label beside it, unless it is a branch of a tree, whose
+    // label sits over its arm.
+    const endsHere = (e) => { const [ru, rl] = edgeRows(d, e); return rl === r + 1 && !d.elbow[e] && (ru === r || d.through[e]); };
     const startsHere = (e) => { const [ru, rl] = edgeRows(d, e); return ru === r && (rl === r + 1 || d.through[e] || d.elbow[e]); };
-    const elbowHere = (e) => d.elbow[e] && edgeRows(d, e)[0] === r;
+    const elbowHere = (e) => d.elbow[e] && !d.fan[e] && edgeRows(d, e)[0] === r;
     const labelled = d.edges.some((edge, e) => (edges.includes(e) || endsHere(e) || elbowHere(e)) && edge.label != null);
     // An arrow head pointing up into a shape of row r.
     const twoWay = d.edges.some((_, e) => {
@@ -1165,6 +1331,8 @@ const diaBits = (() => {
       else if (d.through[e]) drawThrough(g, d, e);
       else if (d.elbow[e]) drawElbow(g, d, e);
     }
+    // The labels of the channels, once every line they could land on is drawn.
+    for (const route of d.routes) drawSideLabel(g, d, route, channelX(d, route));
     // Lines with a chosen side find their way round everything drawn so far: the shortest
     // first, so a longer line runs outside the shorter ones it spans instead of crossing them.
     const order = d.pinned.map((_, i) => i);
@@ -1606,10 +1774,12 @@ const diaBits = (() => {
     if (d.edges[e].label != null) g.text(x + 2, lower.y - 2, d.edges[e].label);
   }
 
-  // An edge that skips rows drawn as an elbow: straight down the upper shape's empty column,
-  // then along the lower shape's row into its side: the middle, or the top corner when two or
-  // more channel lines pass under it into that side. Its label sits beside the line on the
-  // entry row of the region below the upper shape, where a direct edge's would.
+  // An edge drawn as an elbow: straight down the upper shape's empty column, then along the
+  // lower shape's row into its side: the middle, or the top corner when two or more channel
+  // lines pass under it into that side. Elbows from one shape run down the same column and
+  // join where they meet, so the column is a trunk with a branch to each shape. Its label
+  // sits beside the line on the entry row of the region below the upper shape, where a direct
+  // edge's would; the label of a branch sits over its own arm, beside the trunk.
   function drawElbow(g, d, e) {
     const [u, l, au, al] = vertical(d, e);
     const upper = d.nodes[u], lower = d.nodes[l];
@@ -1627,11 +1797,26 @@ const diaBits = (() => {
     g.put(x, y, left ? "└" : "┘");
     if (al) g.put(left ? edge - 1 : edge + 1, y, left ? "▶" : "◀");
     else if (y !== middle(lower) && lower.shape !== "diamond") g.set(edge, y, "┬");
-    if (d.edges[e].label != null) {
+    const label = d.edges[e].label;
+    if (label == null) return;
+    if (d.fan[e]) {
+      g.text(left ? x + 2 : Math.max(0, x - 1 - width(label)), y - 1, label);
+    } else {
       const plan = regionPlan(d, upper.row);
       const row = plan.levels > 0 || plan.height > 2 ? top + plan.height - 2 : top;
-      g.text(x + 2, row, d.edges[e].label);
+      g.text(x + 2, row, label);
     }
+  }
+
+  // The rows a channel line leaves its upper shape and enters its lower shape on.
+  function sideRows(d, route) {
+    const [u, l] = vertical(d, route.edge);
+    const upper = d.nodes[u], lower = d.nodes[l];
+    const uy = route.upperCorner ? upper.y + upper.h - 1 : middle(upper);
+    const under = passingUnder(d, l, gapLeftOf(d, l, route.gap));
+    const ly = route.lowerUnder && under.length > 1 && under[0].edge === route.edge ? middle(lower)
+      : route.lowerUnder ? lower.y + lower.h - 1 : route.lowerCorner ? lower.y : middle(lower);
+    return [uy, ly];
   }
 
   // An edge routed down (or up) a channel in a gap.
@@ -1641,10 +1826,7 @@ const diaBits = (() => {
     // Whether the channel lies left of each shape: the arms may leave to different sides
     // when the channel runs between their columns.
     const upperLeft = gapLeftOf(d, u, route.gap), lowerLeft = gapLeftOf(d, l, route.gap);
-    const uy = route.upperCorner ? upper.y + upper.h - 1 : middle(upper);
-    const under = passingUnder(d, l, lowerLeft);
-    const ly = route.lowerUnder && under.length > 1 && under[0].edge === route.edge ? middle(lower)
-      : route.lowerUnder ? lower.y + lower.h - 1 : route.lowerCorner ? lower.y : middle(lower);
+    const [uy, ly] = sideRows(d, route);
     // The cell of the shape's outline the arm meets on row y: a diamond's top and bottom
     // rows are a cell narrower on each side than its label rows.
     const boundary = (n, left, y) => {
@@ -1665,12 +1847,25 @@ const diaBits = (() => {
     for (let y = uy + 1; y < ly; y++) g.put(col, y, "│");
     g.put(col, uy, upperLeft ? "┌" : "┐");
     g.put(col, ly, lowerLeft ? "└" : "┘");
+  }
+
+  // The label of a channel line: beside the channel, half way down it, or on the nearest row
+  // where no line that crosses the channel runs under it.
+  function drawSideLabel(g, d, route, col) {
     const label = d.edges[route.edge].label;
-    if (label != null) {
-      const y = Math.floor((uy + ly) / 2);
-      if (route.gap === 0) g.text(col - 1 - width(label), y, label);
-      else g.text(col + 2, y, label);
-    }
+    if (label == null) return;
+    const [uy, ly] = sideRows(d, route);
+    const at = route.gap === 0 ? col - 1 - width(label) : col + 2;
+    const clear = (y) => {
+      for (let x = at; x < at + width(label); x++) if ((g.cells[y][x] ?? " ") !== " ") return false;
+      return true;
+    };
+    const mid = Math.floor((uy + ly) / 2);
+    const rows = [];
+    for (let y = uy + 1; y < ly; y++) rows.push(y);
+    rows.sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid));
+    const y = rows.find(clear) ?? mid;
+    g.text(at, y, label);
   }
 
   // ----- trees -----
@@ -1744,15 +1939,75 @@ const diaBits = (() => {
   }
 
   // Render a diaBits block to text lines, or throw a string explaining the problem.
-  function render(source) {
+  //
+  // With `fit`, the columns the page has for it, a diagram that would be wider has the
+  // labels of its shapes wrapped at their spaces: as little as makes it fit, and to no less
+  // than WRAP_FLOOR columns when nothing does. The labels of lines are left alone.
+  function render(source, fit) {
     if (kind(source) === "tree") {
       const nodes = parseTree(source);
+      if (fit != null) {
+        // A shape's place depends on its depth alone, so each label has what is left of the
+        // page to the right of it.
+        for (const n of nodes) {
+          n.label = wrap(n.label, Math.max(WRAP_FLOOR, fit - n.depth * TREE_INDENT - outline(n.shape)));
+        }
+      }
       layoutTree(nodes);
       return drawTree(nodes);
     }
+    return fit != null ? fitFlowchart(source, fit) : flowchart(source, null).lines;
+  }
+
+  // A flowchart laid out and drawn, with each shape's label wrapped at its limit when limits
+  // are given. Also returns, for each shape, the columns of text there is room for in the
+  // columns it spans: more than it uses when another shape or a line makes them wider.
+  function flowchart(source, limits) {
     const d = parse(source);
+    if (limits) d.nodes.forEach((n, i) => { n.label = wrap(n.label, limits[i]); });
     layout(d);
-    return draw(d);
+    const room = d.nodes.map((n, i) => {
+      const [c0, c1] = d.span[i];
+      return Math.max(0, d.gaps[c1].x - d.gaps[c0].x - d.gaps[c0].width - outline(n.shape));
+    });
+    return { lines: draw(d), room };
+  }
+
+  // A flowchart no wider than `fit` columns, when wrapping its labels can make it so.
+  //
+  // Every label is held to one limit, and the loosest limit that fits is found by halving:
+  // the widest labels are the first to wrap, and no label wraps more than the page needs.
+  // When even WRAP_FLOOR leaves the diagram too wide, that is what it gets, being the
+  // narrowest it goes. Last, each label is let out again to the room its columns have
+  // anyway: a title across every column, or a shape beside one that could not be narrowed.
+  function fitFlowchart(source, fit) {
+    const wide = (lines) => Math.max(0, ...lines.map(width));
+    const labels = parse(source).nodes.map((n) => n.label);
+    const widest = Math.max(0, ...labels.flatMap((l) => labelLines(l).map(width)));
+    const plain = flowchart(source, null).lines;
+    if (wide(plain) <= fit || widest <= WRAP_FLOOR) return plain;
+    // A limit that cannot be drawn (a line with a chosen side finds no way) does not fit.
+    const attempt = (limits) => { try { return flowchart(source, limits); } catch { return null; } };
+    const all = (limit) => labels.map(() => limit);
+    let best = attempt(all(WRAP_FLOOR));
+    if (!best || wide(best.lines) >= wide(plain)) return plain;
+    let limit = WRAP_FLOOR;
+    if (wide(best.lines) <= fit) {
+      // `limit` fits and `over` does not.
+      let over = widest;
+      while (limit + 1 < over) {
+        const middle = Math.floor((limit + over) / 2);
+        const drawn = attempt(all(middle));
+        if (drawn && wide(drawn.lines) <= fit) { limit = middle; best = drawn; }
+        else over = middle;
+      }
+    }
+    const roomy = best.room.map((room) => Math.max(room, limit));
+    if (labels.some((label, i) => wrap(label, roomy[i]) !== wrap(label, limit))) {
+      const drawn = attempt(roomy);
+      if (drawn && wide(drawn.lines) <= Math.max(wide(best.lines), fit)) best = drawn;
+    }
+    return best.lines;
   }
 
   return { render, charWidth, width };
@@ -2155,6 +2410,8 @@ const render = {
   pageId: "",
   headings: [],
   links: [],
+  // The source of each diaBits block on the page, to draw it again when the width changes.
+  diagrams: [],
   slugs: new Map(),
 
   noteLink(target) {
@@ -2272,6 +2529,7 @@ const DIAGRAM_LINK_MARK = 0xe000;
 // [[page]] and [[page|label]] in a diagram's labels: each becomes a run of one private-use
 // character (a different one per link) as wide as the text it shows, so the diagram is laid
 // out around the text without ever parsing it; the runs become links in the drawn lines.
+// The spaces between the words of that text stay spaces: a label can wrap inside a link.
 function markDiagramLinks(source) {
   const links = [];
   const marked = source.replace(/\[\[([^\[\]\n]+?)\]\]/g, (_, body) => {
@@ -2281,21 +2539,66 @@ function markDiagramLinks(source) {
     render.noteLink(target);
     const text = bar >= 0 ? body.slice(bar + 1) : target.kind === "page" ? render.wiki.title(target.id) : raw;
     const mark = String.fromCodePoint(DIAGRAM_LINK_MARK + links.length);
-    links.push({ text, target });
-    return mark.repeat(Math.max(1, diaBits.width(text)));
+    const words = text.split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      links.push({ text, target });
+      return mark.repeat(Math.max(1, diaBits.width(text)));
+    }
+    links.push({ text: words.join(" "), target });
+    return words.map((word) => mark.repeat(diaBits.width(word))).join(" ");
   });
   return { marked, links };
 }
 
+// A diagram as it comes, in a block that keeps its number: fitDiagrams draws it again,
+// wrapped to the room it has, once the block is on the page and that room can be measured.
 function diagramHtml(source) {
-  let lines, links;
+  let drawn;
   try {
-    let marked;
-    ({ marked, links } = markDiagramLinks(source));
-    lines = diaBits.render(marked);
+    drawn = diagramLines(source, null);
   } catch (problem) {
     return `<pre class="diabits-error"><code>${esc(source)}</code><div class="diabits-problem">diaBits: ${esc(problem)}</div></pre>\n`;
   }
+  const number = render.diagrams.push(source) - 1;
+  return `<pre class="diabits" data-diagram="${number}" data-width="${drawn.width}" aria-label="Diagram">${drawn.html}</pre>\n`;
+}
+
+// The columns of text a diagram's block has room for: the width of what it sits in, less its
+// own padding and border, in characters of its own font.
+function diagramColumns(pre) {
+  const probe = document.createElement("span");
+  probe.textContent = "0".repeat(40);
+  probe.style.cssText = "position:absolute;visibility:hidden;white-space:pre";
+  pre.appendChild(probe);
+  const ch = probe.getBoundingClientRect().width / 40;
+  probe.remove();
+  if (!(ch > 0)) return null;
+  const px = (el, keys) => { const cs = getComputedStyle(el); return keys.reduce((sum, k) => sum + (parseFloat(cs[k]) || 0), 0); };
+  const room = pre.parentElement.clientWidth - px(pre.parentElement, ["paddingLeft", "paddingRight"])
+    - px(pre, ["paddingLeft", "paddingRight", "borderLeftWidth", "borderRightWidth"]);
+  return Math.max(1, Math.floor(room / ch + 0.01));
+}
+
+// Draw each diagram on the page again when the room it has is no longer the room it was
+// drawn for: its labels wrap to fit, as they do in the terminal.
+function fitDiagrams() {
+  document.querySelectorAll("#content pre.diabits[data-diagram]").forEach((pre) => {
+    const source = render.diagrams[+pre.dataset.diagram];
+    const columns = diagramColumns(pre);
+    if (source == null || columns == null) return;
+    const was = pre.dataset.columns == null ? Infinity : +pre.dataset.columns;
+    if (columns === was) return;
+    pre.dataset.columns = columns;
+    // As wide as it comes fits, and did before: nothing to draw again.
+    if (Math.min(was, columns) >= +pre.dataset.width) return;
+    try { pre.innerHTML = diagramLines(source, columns).html; } catch {}
+  });
+}
+
+// The drawn lines of a diagram as HTML, and how many columns the widest takes.
+function diagramLines(source, fit) {
+  const { marked, links } = markDiagramLinks(source);
+  const lines = diaBits.render(marked, fit);
   // Every non-ASCII character sits in a box one (or two) cells wide, so lines stay aligned
   // whichever font ends up drawing the box-drawing characters.
   const cells = (text) => {
@@ -2312,20 +2615,42 @@ function diagramHtml(source) {
     }
     return out;
   };
+  // How much of each link's text is written: a link wrapped over several rows of its shape
+  // is written a piece at a time.
+  const written = links.map(() => 0);
   const html = lines.map((line) => {
     let out = "", plain = "";
     const chars = [...line];
     for (let i = 0; i < chars.length; i++) {
       const k = chars[i].codePointAt(0) - DIAGRAM_LINK_MARK;
       if (k < 0 || k >= links.length) { plain += chars[i]; continue; }
-      while (chars[i + 1] === chars[i]) i++;
+      // The columns of marker in this piece: its words, and the spaces between them.
+      const mark = chars[i];
+      let columns = 1;
+      for (;;) {
+        while (chars[i + 1] === mark) { i++; columns++; }
+        if (chars[i + 1] !== " " || chars[i + 2] !== mark) break;
+        i++;
+      }
       out += cells(plain);
       plain = "";
-      out += render.linkHtml(links[k].target, cells(links[k].text));
+      // That many columns of the text from where the last piece ended, with the spaces
+      // among them (the one a break fell on is passed over).
+      const rest = [...links[k].text.slice(written[k]).replace(/^\s+/, "")];
+      const start = links[k].text.length - rest.join("").length;
+      let end = rest.length;
+      for (let j = 0; j < rest.length; j++) {
+        const space = /\s/.test(rest[j]), w = diaBits.charWidth(rest[j].codePointAt(0));
+        if (columns === 0 && (w > 0 || space)) { end = j; break; }
+        if (!space) columns = Math.max(0, columns - w);
+      }
+      const piece = rest.slice(0, end).join("");
+      written[k] = start + piece.length;
+      out += render.linkHtml(links[k].target, cells(piece));
     }
     return out + cells(plain);
   }).join("\n");
-  return `<pre class="diabits" aria-label="Diagram">${html}</pre>\n`;
+  return { html, width: Math.max(0, ...lines.map(diaBits.width)) };
 }
 
 // Cells holding only ^^ merge with the cell above, cells holding only << with the cell to
@@ -2437,6 +2762,7 @@ function renderPage(wiki, source, id) {
   render.pageId = id;
   render.headings = [];
   render.links = [];
+  render.diagrams = [];
   render.slugs = new Map();
   let tokens = md.lexer(parsable(page.text));
   // The first thing on the page is its title heading: shown above the page instead.
@@ -2797,6 +3123,7 @@ function showPage(id, path, anchor) {
   $("source-btn").onclick = () => { state.showSource = !state.showSource; showPage(id, path, anchor); };
   const content = $("content");
   content.querySelectorAll("table").forEach(fixTable);
+  fitDiagrams();
   hydrateImages(content);
   document.title = `${page.title} · wikiBits`;
   drawTree();
@@ -3065,6 +3392,9 @@ function wire() {
   $("more-btn").onclick = showHelp;
   $("overlay").onclick = (e) => { if (e.target === $("overlay") || e.target.tagName === "IMG" || e.target.closest("a")) closeOverlay(); };
   window.addEventListener("scroll", saveScrollSoon, { passive: true });
+  // Diagrams wrap to the page's width: they are drawn again a moment after it changes.
+  let fitTimer = null;
+  new ResizeObserver(() => { clearTimeout(fitTimer); fitTimer = setTimeout(fitDiagrams, 120); }).observe($("page"));
   document.addEventListener("click", (e) => {
     if (e.target.closest("a[href^='#']")) saveScroll();
     const a = e.target.closest("a[data-anchor]");

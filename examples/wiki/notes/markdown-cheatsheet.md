@@ -83,7 +83,10 @@ stacked in a column line up. Empty slots pick a column instead: `,, z(End)` puts
 third column. `id[label]`
 is a box, `id(label)` a rounded pill, `id<label>` a diamond; a label can hold commas
 (`a[Hello, world]`) and breaks over lines at `\n` (`a[Go to the\npet store]`), making the
-shape taller; a many-line diamond keeps its points on every row. Lines join ids with `-->`,
+shape taller; a many-line diamond keeps its points on every row. A diagram that would be
+wider than the page wraps the labels of its shapes by itself, at their spaces: only as far
+as it takes to fit, never to lines shorter than 12 columns and never splitting a word, so a
+`\n` is for a break you want wherever the page is wide (labels on lines do not wrap). Lines join ids with `-->`,
 `<--`, `<->` or `---`, can be chained, and take a label after `|`. Lines between neighbouring
 rows go straight down (fanning out and merging as needed). A line that skips rows runs
 straight down too when its column is empty in between, or down its empty column and across
@@ -96,6 +99,28 @@ line that leaves a shape on a side where another line arrives leaves from the sh
 so the two never meet at one point. A block that does not parse shows its source with the
 problem. A diagram wider than the page scrolls sideways (`h` / `l`, the arrows, or a sideways
 wheel).
+
+Several lines out of one shape that run down its empty column share it, like the branches
+of a tree: one trunk down the column, on into the shape under it when a line goes there, and
+a branch off it into the side of each shape beside it, each label over its own branch. A
+line to the very next row joins the trunk as well, so a question whose answers are stacked
+in the next column draws as a tree, with no bus and no channels:
+
+```diaBits
+q<Which one?>,
+,a[The first]
+,b[The second]
+,c[The third]
+z(None of them),
+
+q --> a | One
+q --> b | Two
+q --> c | Three
+q --> z | Otherwise
+```
+
+A line that points back up into the shape (`a --> q`) keeps off the trunk and goes round by
+a channel; lines that all point back up into it make a tree of their own.
 
 A line can be told where to leave and enter its shapes when the default route is not the one
 you want. Put a side after the id, in brackets: `a(R) --> b(T)` leaves the right of `a` and

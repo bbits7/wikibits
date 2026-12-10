@@ -282,6 +282,10 @@ pub struct App {
     toc_fresh: bool,
 
     pub focus: Focus,
+    /// The pages column (`[`) and the related column (`]`) are put away, leaving their room
+    /// to the page.
+    pub hide_tree: bool,
+    pub hide_related: bool,
     picker: Option<Picker>,
     images: HashMap<(PathBuf, u16, u16), Option<Rc<SlicedProtocol>>>,
 
@@ -346,6 +350,8 @@ impl App {
             toc_expanded: HashSet::new(),
             toc_fresh: true,
             focus: Focus::Content,
+            hide_tree: false,
+            hide_related: false,
             picker,
             images: HashMap::new(),
             status: String::new(),
@@ -564,14 +570,36 @@ impl App {
         if (width, height) != (self.render_width, self.render_height) {
             self.render_width = width;
             self.render_height = height;
-            let scroll = self.scroll;
+            // The lines rewrap, so the same line number is another part of the page: stay
+            // on what was at the top.
+            let (scroll, place) = (self.scroll, self.place());
             self.render_current();
+            let scroll = place.and_then(|p| self.line_at(p)).unwrap_or(scroll);
             self.scroll = scroll.min(self.max_scroll());
             self.sel = None;
             // The lines rewrap, so the selected columns no longer mean anything.
             self.select = None;
             self.rebuild_related();
         }
+    }
+
+    /// Where the top of the view is in the page's source: the place its line comes from, and
+    /// which of the lines from that place it is, out of how many.
+    fn place(&self) -> Option<(usize, usize, usize)> {
+        let sources = &self.rendered.as_ref()?.sources;
+        let at = *sources.get(self.scroll)?;
+        let first = sources.partition_point(|&s| s < at);
+        let count = sources[first..].iter().take_while(|&&s| s == at).count();
+        Some((at, self.scroll - first, count))
+    }
+
+    /// The line that is at such a place now, the page having been drawn again: as far through
+    /// the lines from that place as it was (a paragraph has more of them on a narrower page).
+    fn line_at(&self, (at, index, count): (usize, usize, usize)) -> Option<usize> {
+        let sources = &self.rendered.as_ref()?.sources;
+        let first = sources.partition_point(|&s| s < at);
+        let now = sources[first..].iter().take_while(|&&s| s == at).count();
+        Some(first + (index * now).checked_div(count).unwrap_or(0))
     }
 
     fn render_current(&mut self) {
@@ -1192,7 +1220,7 @@ impl App {
         {
             self.tree_sel = i;
         }
-        self.focus = Focus::Tree;
+        self.focus_on(Focus::Tree);
     }
 
     /// The folder and name of what Shift+J/K moves: the selected row in the pages column,
@@ -2714,9 +2742,11 @@ impl App {
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::BackTab => self.cycle_focus(-1),
-            KeyCode::Char('1') => self.focus = Focus::Tree,
-            KeyCode::Char('2') => self.focus = Focus::Content,
-            KeyCode::Char('3') => self.focus = Focus::Related,
+            KeyCode::Char('1') => self.focus_on(Focus::Tree),
+            KeyCode::Char('2') => self.focus_on(Focus::Content),
+            KeyCode::Char('3') => self.focus_on(Focus::Related),
+            KeyCode::Char('[') => self.toggle_column(Focus::Tree),
+            KeyCode::Char(']') => self.toggle_column(Focus::Related),
             KeyCode::Char('b') | KeyCode::Backspace => self.back(),
             KeyCode::Char('f') => self.forward(),
             KeyCode::Char('v') => self.toggle_raw(),
@@ -2737,10 +2767,50 @@ impl App {
         }
     }
 
+    /// Whether a column is put away. The page never is.
+    fn hidden(&self, column: Focus) -> bool {
+        match column {
+            Focus::Tree => self.hide_tree,
+            Focus::Content => false,
+            Focus::Related => self.hide_related,
+        }
+    }
+
+    /// Step to the next (or previous) column on show.
     fn cycle_focus(&mut self, delta: isize) {
         const ORDER: [Focus; 3] = [Focus::Tree, Focus::Content, Focus::Related];
-        let i = ORDER.iter().position(|f| *f == self.focus).unwrap_or(1) as isize;
-        self.focus = ORDER[(i + delta).rem_euclid(3) as usize];
+        let mut i = ORDER.iter().position(|f| *f == self.focus).unwrap_or(1) as isize;
+        loop {
+            i = (i + delta).rem_euclid(3);
+            if !self.hidden(ORDER[i as usize]) {
+                break;
+            }
+        }
+        self.focus = ORDER[i as usize];
+    }
+
+    /// Move to a column, bringing it back first if it was put away.
+    fn focus_on(&mut self, column: Focus) {
+        match column {
+            Focus::Tree => self.hide_tree = false,
+            Focus::Content => {}
+            Focus::Related => self.hide_related = false,
+        }
+        self.focus = column;
+    }
+
+    /// Put the pages or the related column away, or bring it back. The page takes the room,
+    /// and the focus when it was in the column that went.
+    fn toggle_column(&mut self, column: Focus) {
+        let hide = !self.hidden(column);
+        match column {
+            Focus::Tree => self.hide_tree = hide,
+            Focus::Content => return,
+            Focus::Related => self.hide_related = hide,
+        }
+        if hide && self.focus == column {
+            self.focus = Focus::Content;
+        }
     }
 
     fn tree_key(&mut self, key: KeyEvent, ctrl: bool) {
@@ -3131,6 +3201,68 @@ mod tests {
         assert_eq!(word_columns("日本 go", 1), Some((0, 4)));
         assert_eq!(word_columns("日本 go", 5), Some((5, 7)));
         assert_eq!(word_columns("short", 40), None);
+    }
+
+    #[test]
+    fn the_top_of_the_view_stays_put_when_the_page_changes_width() {
+        let words =
+            "Plain words that take more lines the narrower the page they are on. ".repeat(6);
+        let page = format!(
+            "# Home\n\n{words}\n\n{words}\n\n```diaBits\na[One]\nb[Two]\na --> b\n```\n\n{words}\n\n{words}\n"
+        );
+        let mut app = app_with(&[("index", &page)], "place");
+        let top = |app: &App| app.rendered.as_ref().unwrap().lines[app.scroll].to_string();
+        let lines = |app: &App| app.rendered.as_ref().unwrap().lines.len();
+        // The diagram's first line at the top of the view, on a page 40 columns wide.
+        app.scroll = (0..lines(&app))
+            .find(|&i| {
+                app.rendered.as_ref().unwrap().lines[i]
+                    .to_string()
+                    .contains('┌')
+            })
+            .unwrap();
+        let narrow = (app.scroll, lines(&app));
+        // Wider (a column put away), the paragraphs above take fewer lines: it is still there.
+        app.set_size(100, 10);
+        assert!(top(&app).contains("┌─────┐"), "{}", top(&app));
+        assert!(app.scroll < narrow.0 && lines(&app) < narrow.1);
+        // And back again.
+        app.set_size(40, 10);
+        assert!(top(&app).contains("┌─────┐"), "{}", top(&app));
+        assert_eq!((app.scroll, lines(&app)), narrow);
+        // Part of the way through a paragraph stays that part of the way through it.
+        app.scroll = 6;
+        let sentence = top(&app);
+        app.set_size(41, 10);
+        assert_eq!(top(&app)[..20], sentence[..20]);
+    }
+
+    #[test]
+    fn a_column_put_away_gives_up_the_focus_and_comes_back_when_asked_for() {
+        let mut app = app_with(&[("index", "# Home")], "columns");
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char('1'));
+        assert!(app.focus == Focus::Tree);
+        // `[` puts the pages column away: the page takes the focus it held.
+        press(&mut app, KeyCode::Char('['));
+        assert!(app.hide_tree && app.focus == Focus::Content);
+        // Tab steps over a column that is away.
+        press(&mut app, KeyCode::Tab);
+        assert!(app.focus == Focus::Related);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.focus == Focus::Content);
+        press(&mut app, KeyCode::BackTab);
+        assert!(app.focus == Focus::Related);
+        // `]` puts the related column away as well; only the page is left to Tab to.
+        press(&mut app, KeyCode::Char(']'));
+        assert!(app.hide_related && app.focus == Focus::Content);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.focus == Focus::Content);
+        // Asking for a column by number brings it back, and so does its key.
+        press(&mut app, KeyCode::Char('1'));
+        assert!(!app.hide_tree && app.focus == Focus::Tree);
+        press(&mut app, KeyCode::Char(']'));
+        assert!(!app.hide_related && app.focus == Focus::Tree);
     }
 
     #[test]

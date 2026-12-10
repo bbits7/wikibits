@@ -24,6 +24,10 @@
 //! down the left and right. Such a line is drawn after the others, by the shortest clear
 //! path between those places.
 //!
+//! Several lines out of one shape to shapes stacked in another column, with the column under
+//! the shape left empty, are drawn as a tree: one trunk down that column, on into the shape
+//! under it if a line goes there, and a branch into the side of each shape beside it.
+//!
 //! ```text
 //! diaType: tree
 //! root(Live Game State)
@@ -35,6 +39,10 @@
 //! A tree has one shape per line; the leading dots say how deep it sits, one more than its
 //! parent, and the lines from a parent down and across to its children are implied. Any
 //! number of roots (no dots) can follow each other.
+//!
+//! `\n` in a label breaks it over two rows of its shape. A diagram that is wider than the
+//! page it is drawn for has its labels broken at their spaces as well, as little as makes
+//! it fit and never to lines shorter than `WRAP_FLOOR` columns (see `render`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -160,9 +168,12 @@ struct Diagram {
     span: Vec<(usize, usize)>,
     /// Lines that skip rows but run straight down the empty cells of their column.
     through: Vec<bool>,
-    /// Lines that skip rows drawn as an elbow: down the empty column of their upper shape,
-    /// then along the lower shape's row into its side.
+    /// Lines drawn as an elbow: down the empty column of their upper shape, then along the
+    /// lower shape's row into its side.
     elbow: Vec<bool>,
+    /// Elbows that share that column with another line from the same shape, an elbow or one
+    /// straight down: the branches of a tree, each with its label over its own arm.
+    fan: Vec<bool>,
     /// Lines routed down a channel in a gap.
     routes: Vec<Route>,
     /// The gaps a line can run down: gap 0 is left of the first column, gap `columns` right
@@ -201,8 +212,11 @@ struct Gap {
     /// Where it starts and how wide it is.
     x: usize,
     width: usize,
-    /// Columns at its start kept for the label of a line drawn along a row across it.
+    /// Columns at its start kept for the label of a line drawn along a row across it, or of
+    /// a tree's branch that runs right across it.
     lead: usize,
+    /// Columns at its end kept for the label of a tree's branch that runs left across it.
+    trail: usize,
 }
 
 /// Columns between shapes on the same row.
@@ -238,20 +252,149 @@ fn kind(source: &str) -> Result<Kind, String> {
     Ok(kind.unwrap_or(Kind::Flowchart))
 }
 
+/// Columns of text a label is never wrapped below, so that a shape stays wide enough to
+/// read. A word longer than this is not split either.
+const WRAP_FLOOR: usize = 12;
+
 /// Render a diaBits block to text lines, or explain what is wrong with it.
-pub fn render(source: &str) -> Result<Vec<String>, String> {
+///
+/// With `fit`, the columns the page has for it, a diagram that would be wider has the labels
+/// of its shapes wrapped at their spaces: as little as makes it fit, and to no less than
+/// `WRAP_FLOOR` columns when nothing does. The labels of lines are left alone.
+pub fn render(source: &str, fit: Option<usize>) -> Result<Vec<String>, String> {
     match kind(source)? {
-        Kind::Flowchart => {
-            let mut diagram = parse(source)?;
-            layout(&mut diagram);
-            draw(&diagram)
-        }
+        Kind::Flowchart => match fit {
+            Some(fit) => fit_flowchart(source, fit),
+            None => Ok(flowchart(source, None)?.0),
+        },
         Kind::Tree => {
             let mut nodes = parse_tree(source)?;
+            if let Some(fit) = fit {
+                // A shape's place depends on its depth alone, so each label has what is left
+                // of the page to the right of it.
+                for n in &mut nodes {
+                    let room = fit.saturating_sub(n.depth * TREE_INDENT + outline(n.shape));
+                    n.label = wrap(&n.label, room.max(WRAP_FLOOR));
+                }
+            }
             layout_tree(&mut nodes);
             Ok(draw_tree(&nodes))
         }
     }
+}
+
+/// A flowchart laid out and drawn, with each shape's label wrapped at its limit when limits
+/// are given. Also returns, for each shape, the columns of text there is room for in the
+/// columns it spans: more than it uses when another shape or a line makes them wider.
+fn flowchart(source: &str, limits: Option<&[usize]>) -> Result<(Vec<String>, Vec<usize>), String> {
+    let mut d = parse(source)?;
+    if let Some(limits) = limits {
+        for (node, &limit) in d.nodes.iter_mut().zip(limits) {
+            node.label = wrap(&node.label, limit);
+        }
+    }
+    layout(&mut d);
+    let room = d
+        .nodes
+        .iter()
+        .zip(&d.span)
+        .map(|(n, &(c0, c1))| {
+            (d.gaps[c1].x - d.gaps[c0].x - d.gaps[c0].width).saturating_sub(outline(n.shape))
+        })
+        .collect();
+    Ok((draw(&d)?, room))
+}
+
+/// A flowchart no wider than `fit` columns, when wrapping its labels can make it so.
+///
+/// Every label is held to one limit, and the loosest limit that fits is found by halving:
+/// the widest labels are the first to wrap, and no label wraps more than the page needs.
+/// When even `WRAP_FLOOR` leaves the diagram too wide, that is what it gets, being the
+/// narrowest it goes. Last, each label is let out again to the room its columns have
+/// anyway: a title across every column, or a shape beside one that could not be narrowed.
+fn fit_flowchart(source: &str, fit: usize) -> Result<Vec<String>, String> {
+    let wide = |lines: &[String]| lines.iter().map(|l| l.width()).max().unwrap_or(0);
+    let labels: Vec<String> = parse(source)?.nodes.into_iter().map(|n| n.label).collect();
+    let widest = labels
+        .iter()
+        .flat_map(|l| label_lines(l))
+        .map(|l| l.width())
+        .max()
+        .unwrap_or(0);
+    let (plain, _) = flowchart(source, None)?;
+    if wide(&plain) <= fit || widest <= WRAP_FLOOR {
+        return Ok(plain);
+    }
+    // A limit that cannot be drawn (a line with a chosen side finds no way) does not fit.
+    let attempt = |limits: &[usize]| flowchart(source, Some(limits)).ok();
+    let all = |limit: usize| vec![limit; labels.len()];
+    let Some(mut best) = attempt(&all(WRAP_FLOOR)).filter(|(lines, _)| wide(lines) < wide(&plain))
+    else {
+        return Ok(plain);
+    };
+    let mut limit = WRAP_FLOOR;
+    if wide(&best.0) <= fit {
+        // `limit` fits and `over` does not.
+        let mut over = widest;
+        while limit + 1 < over {
+            let middle = (limit + over) / 2;
+            match attempt(&all(middle)) {
+                Some(drawn) if wide(&drawn.0) <= fit => (limit, best) = (middle, drawn),
+                _ => over = middle,
+            }
+        }
+    }
+    let roomy: Vec<usize> = best.1.iter().map(|&room| room.max(limit)).collect();
+    if labels
+        .iter()
+        .zip(&roomy)
+        .any(|(label, &room)| wrap(label, room) != wrap(label, limit))
+        && let Some(drawn) = attempt(&roomy)
+        && wide(&drawn.0) <= wide(&best.0).max(fit)
+    {
+        best = drawn;
+    }
+    Ok(best.0)
+}
+
+/// A label with each of its lines that is wider than `limit` columns broken at its spaces
+/// into lines that fit. A word is never split: one wider than the limit sets the width
+/// instead. The lines are then evened out, as narrow as they go without adding a line, so a
+/// label that just misses the limit is not left with one word on its last line.
+fn wrap(label: &str, limit: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in label_lines(label) {
+        if line.width() <= limit {
+            out.push(line.to_string());
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let longest = words.iter().map(|w| w.width()).max().unwrap_or(0);
+        let count = fill(&words, limit.max(longest)).len();
+        // Their columns, less the spaces the breaks take, shared between the lines.
+        let columns = words.iter().map(|w| w.width()).sum::<usize>() + words.len() - count;
+        let mut width = longest.max(columns.div_ceil(count));
+        while fill(&words, width).len() > count {
+            width += 1;
+        }
+        out.extend(fill(&words, width));
+    }
+    out.join("\\n")
+}
+
+/// Words put on lines of at most `limit` columns, as many to a line as fit.
+fn fill(words: &[&str], limit: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in words {
+        match lines.last_mut() {
+            Some(last) if last.width() + 1 + word.width() <= limit => {
+                last.push(' ');
+                last.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
 }
 
 // ----- parsing ------------------------------------------------------------------------
@@ -405,6 +548,7 @@ fn parse(source: &str) -> Result<Diagram, String> {
         span: Vec::new(),
         through: Vec::new(),
         elbow: Vec::new(),
+        fan: Vec::new(),
         routes: Vec::new(),
         gaps: Vec::new(),
         height: 0,
@@ -459,6 +603,14 @@ fn parse_shape(item: &str) -> Option<(&str, &str, Shape)> {
         .then_some((id, label, shape))
 }
 
+/// Columns a shape's outline and the space inside it add to its label.
+fn outline(shape: Shape) -> usize {
+    match shape {
+        Shape::Box | Shape::Pill => 4,
+        Shape::Diamond => 6,
+    }
+}
+
 /// Columns a shape takes for its label: its widest line plus the outline.
 fn shape_width(shape: Shape, label: &str) -> usize {
     let width = label_lines(label)
@@ -466,10 +618,7 @@ fn shape_width(shape: Shape, label: &str) -> usize {
         .map(|l| l.width())
         .max()
         .unwrap_or(0);
-    match shape {
-        Shape::Box | Shape::Pill => width + 4,
-        Shape::Diamond => width + 6,
-    }
+    width + outline(shape)
 }
 
 // ----- layout -------------------------------------------------------------------------
@@ -508,9 +657,11 @@ fn edge_extent(d: &Diagram, e: usize) -> (usize, usize) {
 /// Whether an edge that skips rows is drawn straight down instead of round a channel: its
 /// ends sit in the same columns, no shape on the rows between touches those columns, and
 /// no line drawn between those rows crosses or shares the column (that would need a
-/// junction).
+/// junction). The elbows from its own upper shape are the exception: they branch off the
+/// column, which is then the trunk of a tree, when they agree with it on whether an arrow
+/// head points up into the shape.
 fn goes_through(d: &Diagram, e: usize) -> bool {
-    let (u, l, _, _) = d.edges[e].vertical(&d.nodes);
+    let (u, l, au, _) = d.edges[e].vertical(&d.nodes);
     let (ru, rl) = (d.nodes[u].row, d.nodes[l].row);
     if rl <= ru + 1 || d.span[u] != d.span[l] {
         return false;
@@ -529,35 +680,47 @@ fn goes_through(d: &Diagram, e: usize) -> bool {
         if f == e {
             return false;
         }
-        let (fu, fl, _, _) = d.edges[f].vertical(&d.nodes);
+        let (fu, fl, fau, _) = d.edges[f].vertical(&d.nodes);
         let (ra, rb) = (d.nodes[fu].row, d.nodes[fl].row);
+        let (lo, hi) = edge_extent(d, f);
+        if d.elbow[f] {
+            // A branch off this column, or the arm of another shape's elbow across it.
+            return if fu == u {
+                fau != au
+            } else {
+                ru < rb && rb < rl && lo <= x && x <= hi
+            };
+        }
         let between = if rb > ra + 1 {
             // Skipping lines run through their own column or down a channel.
             false
         } else if ra < rb {
-            ru <= ra && rb <= rl
+            // On the bus between its rows, unless it is sure of a channel instead.
+            ru <= ra && rb <= rl && !leaves_the_bus(d, f)
         } else if neighbours(d, fu, fl) {
             ru < ra && ra < rl
         } else {
             // A loop under row `ra` lives in the region below it.
             ru <= ra && ra < rl
         };
-        let (lo, hi) = edge_extent(d, f);
         between && lo <= x && x <= hi
     })
 }
 
-/// Whether an edge that skips rows is drawn as an elbow instead of round a channel: straight
-/// down from the upper shape through its own empty column, then along the lower shape's row
-/// into its side. The column holds no shape on the rows between or on the lower row, no
-/// shape on the lower row sits between the column and the lower shape, and no other line
-/// crosses the column or the arm: a bus or loop between the rows, a line along a row, or a
-/// line down the same column (through or elbow, which are decided in written order).
+/// Whether an edge to a lower row can be drawn as an elbow instead of round a channel or on
+/// a bus: straight down from the upper shape through its own empty column, then along the
+/// lower shape's row into its side. The column holds no shape on the rows between or on the
+/// lower row, no shape on the lower row sits between the column and the lower shape, and no
+/// other line crosses the column or the arm: a bus or loop between the rows, a line along a
+/// row, or a line down another column (through or elbow, which are decided before it).
+/// Elbows from the same shape share its column, as the branches of a tree, and so does a
+/// line from that shape straight down the column, when they agree on whether an arrow head
+/// points up into the shape.
 fn takes_elbow(d: &Diagram, e: usize) -> bool {
-    let (u, l, _, _) = d.edges[e].vertical(&d.nodes);
+    let (u, l, au, _) = d.edges[e].vertical(&d.nodes);
     let (ru, rl) = (d.nodes[u].row, d.nodes[l].row);
     let ((c0, c1), (l0, l1)) = (d.span[u], d.span[l]);
-    if rl <= ru + 1 || (c0 < l1 && l0 < c1) {
+    if rl <= ru || (c0 < l1 && l0 < c1) {
         return false;
     }
     let x = d.nodes[u].center();
@@ -591,22 +754,34 @@ fn takes_elbow(d: &Diagram, e: usize) -> bool {
         if f == e {
             return false;
         }
-        let (fu, fl, _, _) = d.edges[f].vertical(&d.nodes);
+        let (fu, fl, fau, _) = d.edges[f].vertical(&d.nodes);
         let (ra, rb) = (d.nodes[fu].row, d.nodes[fl].row);
         let (lo, hi) = edge_extent(d, f);
-        if rb > ra + 1 {
-            if !(d.through[f] || d.elbow[f]) {
-                // Channels run down the gaps.
+        if d.elbow[f] {
+            // From the same shape, down the same column: a branch of the same tree, unless
+            // only one of the two points an arrow head up into the shape.
+            if fu == u {
+                return fau != au;
+            }
+            // Down a column the arm crosses, or along a row across the column.
+            (ra < rl && rl <= rb && arm.contains(&d.nodes[fu].center()))
+                || (ru < rb && rb <= rl && lo <= x && x <= hi)
+        } else if rb > ra + 1 {
+            // Channels run down the gaps.
+            if !d.through[f] {
                 return false;
             }
-            // Down the same column from the same shape, down a column the arm crosses, or
-            // (an elbow) along a row across the column.
-            fu == u
-                || (ra < rl && rl <= rb && arm.contains(&d.nodes[fu].center()))
-                || (d.elbow[f] && ru < rb && rb <= rl && lo <= x && x <= hi)
+            // Straight down the same column: the trunk this elbow branches off, unless only
+            // one of the two points an arrow head up into the shape.
+            if fu == u {
+                return fau != au;
+            }
+            // Straight down a column the arm crosses.
+            ra < rl && rl <= rb && arm.contains(&d.nodes[fu].center())
         } else {
             let between = if ra < rb {
-                ru <= ra && rb <= rl
+                // On the bus between its rows, unless it is sure of a channel instead.
+                ru <= ra && rb <= rl && !leaves_the_bus(d, f)
             } else if neighbours(d, fu, fl) {
                 ru < ra && ra <= rl
             } else {
@@ -616,6 +791,62 @@ fn takes_elbow(d: &Diagram, e: usize) -> bool {
             between && lo <= x && x <= hi
         }
     })
+}
+
+/// Decide which lines run straight down or as an elbow. A line that skips rows runs straight
+/// down its column when its shapes line up (see `goes_through`), and otherwise takes an
+/// elbow when it can (see `takes_elbow`). Several from one shape share its column like the
+/// branches of a tree: a trunk down the column, on into the shape under it if a line goes
+/// there, with an elbow off it to each shape beside it. A line to the very next row is drawn
+/// on a bus as a rule; it joins a tree when a line from the same shape that skips rows runs
+/// down that column, so every branch out of the shape leaves the one trunk. Lines without an
+/// arrow head into their upper shape are decided first, then the lines that point back up,
+/// each lot in written order: the branches out of a shape come before the lines returning
+/// to it.
+fn plan_trunks(d: &mut Diagram) {
+    let count = d.edges.len();
+    d.elbow = vec![false; count];
+    d.through = (0..count).map(|e| goes_through(d, e)).collect();
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&e| d.edges[e].vertical(&d.nodes).2);
+    for e in order {
+        let (u, _, au, _) = d.edges[e].vertical(&d.nodes);
+        let (ru, rl) = edge_rows(d, e);
+        if rl <= ru + 1 || d.through[e] {
+            continue;
+        }
+        // The lines from the same shape to the next row that would branch off its column.
+        let joiners: Vec<usize> = (0..count)
+            .filter(|&f| {
+                let (fu, _, fau, _) = d.edges[f].vertical(&d.nodes);
+                let (ra, rb) = edge_rows(d, f);
+                fu == u && fau == au && rb == ra + 1 && !d.elbow[f]
+            })
+            .collect();
+        for &f in &joiners {
+            d.elbow[f] = true;
+        }
+        for &f in &joiners {
+            d.elbow[f] = takes_elbow(d, f);
+        }
+        // One that cannot branch stays on its bus, which crosses the column.
+        d.through[e] = goes_through(d, e);
+        d.elbow[e] = !d.through[e] && takes_elbow(d, e);
+        if !d.through[e] && !d.elbow[e] {
+            for &f in &joiners {
+                d.elbow[f] = false;
+            }
+        }
+    }
+    d.fan = (0..count)
+        .map(|e| {
+            let u = d.edges[e].vertical(&d.nodes).0;
+            d.elbow[e]
+                && (0..count).any(|f| {
+                    f != e && (d.elbow[f] || d.through[f]) && d.edges[f].vertical(&d.nodes).0 == u
+                })
+        })
+        .collect();
 }
 
 fn layout(d: &mut Diagram) {
@@ -690,6 +921,24 @@ fn layout(d: &mut Diagram) {
             }
         }
     }
+    // A labelled line along a row whose shapes have empty columns between them: its label
+    // needs what lies between those columns, and their first gap widens when that is short.
+    for e in &d.edges {
+        let (a, b) = (&d.nodes[e.from], &d.nodes[e.to]);
+        let Some(label) = &e.label else { continue };
+        if a.row != b.row || !neighbours(d, e.from, e.to) {
+            continue;
+        }
+        let (c1, c2) = (
+            d.span[e.from].1.min(d.span[e.to].1),
+            d.span[e.from].0.max(d.span[e.to].0),
+        );
+        if c1 < c2 {
+            let room =
+                widths[c1..c2].iter().sum::<usize>() + gaps[c1 - 1..c2].iter().sum::<usize>();
+            gaps[c1 - 1] += (label.width() + 2).saturating_sub(room);
+        }
+    }
     // Place the shapes, `margin` columns in: by centre, not by left edge, so shapes of
     // different widths in one column share the same centre column exactly. Also notes where
     // each gap starts.
@@ -720,10 +969,34 @@ fn layout(d: &mut Diagram) {
     place(d, &widths, &gaps, 0);
     // With the shapes in place, decide how each line runs, then make room for the channels:
     // the gaps they use widen, and the shapes move right of the channels on the left.
-    d.through = (0..d.edges.len()).map(|e| goes_through(d, e)).collect();
-    d.elbow = vec![false; d.edges.len()];
+    plan_trunks(d);
+    // The label of a tree's branch sits over its arm, beside the trunk: the gap it runs into
+    // keeps those columns clear of channels, and widens until the label ends short of the
+    // shape the branch goes to.
+    let mut grow = vec![0usize; columns.saturating_sub(1)];
     for e in 0..d.edges.len() {
-        d.elbow[e] = takes_elbow(d, e);
+        let Some(label) = d.edges[e].label.as_deref().filter(|_| d.fan[e]) else {
+            continue;
+        };
+        let (u, l, _, _) = d.edges[e].vertical(&d.nodes);
+        let (x, lower) = (d.nodes[u].center(), &d.nodes[l]);
+        if x < lower.center() {
+            // The first column past the label and a space after it.
+            let end = x + 3 + label.width();
+            let g = d.span[u].1;
+            d.gaps[g].lead = d.gaps[g].lead.max(end.saturating_sub(d.gaps[g].x));
+            grow[g - 1] = grow[g - 1].max(end.saturating_sub(lower.x));
+        } else {
+            // How far left of the trunk the label and a space before it start.
+            let reach = 2 + label.width();
+            let g = d.span[u].0;
+            let gap_end = d.gaps[g].x + d.gaps[g].width;
+            d.gaps[g].trail = d.gaps[g].trail.max((gap_end + reach).saturating_sub(x));
+            grow[g - 1] = grow[g - 1].max((lower.x + lower.w + reach).saturating_sub(x));
+        }
+    }
+    for (gap, more) in gaps.iter_mut().zip(&grow) {
+        *gap += more;
     }
     channel_plan(d);
     // Lines with a chosen side are routed once everything else is drawn; they get room of
@@ -826,7 +1099,8 @@ fn pinned_room(d: &Diagram) -> (Vec<usize>, Vec<usize>) {
 
 /// Columns a gap needs for its channels: outside the shapes a channel sits two columns out
 /// from them, with its label beyond it (on the left, before it); between columns a channel
-/// keeps a column clear on each side, after the room kept for labels along the rows.
+/// keeps a column clear on each side, after the room kept for labels along the rows and
+/// before the room kept for the labels of branches that run left.
 fn gap_width(gap: Gap, g: usize, columns: usize) -> usize {
     if gap.channels == 0 {
         return 0;
@@ -838,7 +1112,7 @@ fn gap_width(gap: Gap, g: usize, columns: usize) -> usize {
     } else if g == columns {
         3 + more + gap.label
     } else {
-        gap.lead + 4 + more + if gap.label > 0 { gap.label + 1 } else { 0 }
+        gap.lead + 4 + more + if gap.label > 0 { gap.label + 1 } else { 0 } + gap.trail
     }
 }
 
@@ -887,11 +1161,55 @@ fn region_count(d: &Diagram) -> usize {
     last + usize::from(loops)
 }
 
+/// The shapes in the way of edge `e` taking a channel in gap `g`: those it would cross along
+/// the rows of its two shapes to reach the gap, and those on the rows between that span the
+/// gap. A gap inside the columns of one of its own shapes counts as a hundred.
+fn gap_blocks(d: &Diagram, e: usize, g: usize) -> usize {
+    // Shapes crossed along its row to reach gap `g` from shape `n`.
+    let arm_blocks = |n: usize| -> usize {
+        let (c0, c1) = d.span[n];
+        if c0 < g && g < c1 {
+            return 100;
+        }
+        d.rows[d.nodes[n].row]
+            .iter()
+            .filter(|&&m| m != n)
+            .filter(|&&m| {
+                let (m0, m1) = d.span[m];
+                if g <= c0 {
+                    m0 < c0 && m1 > g
+                } else {
+                    m1 > c1 && m0 < g
+                }
+            })
+            .count()
+    };
+    let (u, l, _, _) = d.edges[e].vertical(&d.nodes);
+    let (ru, rl) = edge_rows(d, e);
+    // Shapes on the rows between the ends of `e` that span gap `g`.
+    let drop_blocks = d
+        .nodes
+        .iter()
+        .zip(&d.span)
+        .filter(|&(n, &(m0, m1))| n.row > ru && n.row < rl && m0 < g && g < m1)
+        .count();
+    arm_blocks(u) + arm_blocks(l) + drop_blocks
+}
+
+/// Whether a line between neighbouring rows is sure to leave their bus for a channel: it
+/// points back up without lining up (see `wants_channel`) and some gap is clear for it.
+fn leaves_the_bus(d: &Diagram, e: usize) -> bool {
+    let (u, l, au, _) = d.edges[e].vertical(&d.nodes);
+    au && d.nodes[l].row == d.nodes[u].row + 1
+        && d.nodes[u].center() != d.nodes[l].center()
+        && (0..=d.columns).any(|g| gap_blocks(d, e, g) == 0)
+}
+
 /// Plan the lines that run down channels. A line may use a gap it can reach from both its
 /// shapes along their rows without crossing another shape, and that no shape on the rows
 /// between spans. Among those it takes the gap where it crosses the fewest lines (lines
-/// placed before it, lines along the rows it passes, buses between them), the rightmost
-/// when it makes no difference; the longest lines pick first so the shorter ones nest
+/// placed before it, lines along the rows it passes, buses between them, the trunks its
+/// arms would pass on the way to the gap), the rightmost when it makes no difference; the longest lines pick first so the shorter ones nest
 /// around them. In a gap it takes the innermost channel no line sharing any of its rows is
 /// using, so lines that share no rows share a channel. When no gap is clear a skipping line
 /// takes the least blocked one anyway; a back edge between neighbouring rows stays on a bus.
@@ -910,38 +1228,7 @@ fn channel_plan(d: &mut Diagram) {
         let (u, l, au, al) = d.edges[e].vertical(&d.nodes);
         (u == n && au) || (l == n && al)
     };
-    // Shapes crossed along its row to reach gap `g` from shape `n`.
-    let arm_blocks = |n: usize, g: usize| -> usize {
-        let (c0, c1) = d.span[n];
-        if c0 < g && g < c1 {
-            return 100;
-        }
-        d.rows[d.nodes[n].row]
-            .iter()
-            .filter(|&&m| m != n)
-            .filter(|&&m| {
-                let (m0, m1) = d.span[m];
-                if g <= c0 {
-                    m0 < c0 && m1 > g
-                } else {
-                    m1 > c1 && m0 < g
-                }
-            })
-            .count()
-    };
-    // Shapes on the rows between the ends of `e` that span gap `g`.
-    let drop_blocks = |e: usize, g: usize| -> usize {
-        let (ru, rl) = edge_rows(d, e);
-        d.nodes
-            .iter()
-            .zip(&d.span)
-            .filter(|&(n, &(m0, m1))| n.row > ru && n.row < rl && m0 < g && g < m1)
-            .count()
-    };
-    let blocks = |e: usize, g: usize| {
-        let (u, l, _, _) = d.edges[e].vertical(&d.nodes);
-        arm_blocks(u, g) + arm_blocks(l, g) + drop_blocks(e, g)
-    };
+    let blocks = |e: usize, g: usize| gap_blocks(d, e, g);
     // Lines not routed through channels that a channel in gap `g` between the rows of `e`
     // would cross: a line along a row between them (2), or along one of its own rows,
     // which it joins instead (1); a bus between two rows in its range (2); an elbow's arm.
@@ -971,26 +1258,51 @@ fn channel_plan(d: &mut Diagram) {
                     } else {
                         0
                     }
-                } else if rb == ra + 1 && ru <= ra && rb <= rl && !wants_channel(d, f) {
-                    let (lo, hi) = edge_extent(d, f);
-                    let x = d.gaps[g].x;
-                    usize::from(lo < x && x <= hi) * 2
-                } else if d.elbow[f] && ru <= rb && rb <= rl {
+                } else if d.elbow[f] {
                     // An elbow's arm runs along row `rb` from its column to its shape.
                     let (lo, hi) = edge_extent(d, f);
                     let x = d.gaps[g].x;
-                    if !(lo < x && x <= hi) {
+                    if !(ru <= rb && rb <= rl && lo < x && x <= hi) {
                         0
                     } else if rb == ru || rb == rl {
                         1
                     } else {
                         2
                     }
+                } else if rb == ra + 1 && ru <= ra && rb <= rl && !wants_channel(d, f) {
+                    let (lo, hi) = edge_extent(d, f);
+                    let x = d.gaps[g].x;
+                    usize::from(lo < x && x <= hi) * 2
                 } else {
                     0
                 }
             })
             .sum()
+    };
+    // The trunks: the columns of a shape, its row, and the lowest row reached by the lines
+    // that run straight down or as elbows from it.
+    let trunks: Vec<((usize, usize), usize, usize)> = (0..d.nodes.len())
+        .filter_map(|n| {
+            let bottom = (0..d.edges.len())
+                .filter(|&f| (d.through[f] || d.elbow[f]) && d.edges[f].vertical(&d.nodes).0 == n)
+                .map(|f| edge_rows(d, f).1)
+                .max()?;
+            Some((d.span[n], d.nodes[n].row, bottom))
+        })
+        .collect();
+    // Trunks the arms of `e` would cross on the way from its shapes to gap `g` (2 each).
+    let trunk_crossings = |e: usize, g: usize| -> usize {
+        let (u, l, _, _) = d.edges[e].vertical(&d.nodes);
+        let crossed = |n: usize| {
+            let ((c0, c1), row) = (d.span[n], d.nodes[n].row);
+            trunks
+                .iter()
+                .filter(|&&((t0, t1), top, bottom)| {
+                    top < row && row < bottom && ((g <= t0 && t1 <= c0) || (c1 <= t0 && t1 <= g))
+                })
+                .count()
+        };
+        2 * (crossed(u) + crossed(l))
     };
     let mut side: Vec<usize> = (0..d.edges.len())
         .filter(|&e| wants_channel(d, e))
@@ -1025,7 +1337,7 @@ fn channel_plan(d: &mut Diagram) {
                     2 * usize::from(gf == g && crosses(e, f)) + meets
                 })
                 .sum();
-            100 * blocks(e, g) + placed + line_crossings(e, g)
+            100 * blocks(e, g) + placed + line_crossings(e, g) + trunk_crossings(e, g)
         };
         let best = (0..gaps)
             .map(|g| (cost(g), g))
@@ -1152,7 +1464,7 @@ fn same_row(d: &Diagram, e: usize) -> bool {
 }
 
 /// Plan the edges between row `r` and row `r + 1`: the edges joining the rows that are not
-/// routed down a channel, and the loops under row `r`.
+/// routed down a channel or drawn as a branch of a tree, and the loops under row `r`.
 fn region_plan(d: &Diagram, r: usize) -> RegionPlan {
     let routed = |e: usize| d.routes.iter().any(|route| route.edge == e);
     let edges: Vec<usize> = (0..d.edges.len())
@@ -1162,7 +1474,7 @@ fn region_plan(d: &Diagram, r: usize) -> RegionPlan {
             if ru == rl {
                 ru == r && !neighbours(d, u, l)
             } else {
-                ru == r && rl == r + 1 && !routed(e)
+                ru == r && rl == r + 1 && !routed(e) && !d.elbow[e]
             }
         })
         .collect();
@@ -1250,16 +1562,17 @@ fn region_plan(d: &Diagram, r: usize) -> RegionPlan {
         placed.push((level, lo, hi));
     }
     // Lines passing straight through from further up end or start here too; an elbow
-    // starts here and carries its label beside it.
+    // starts here and carries its label beside it, unless it is a branch of a tree, whose
+    // label sits over its arm.
     let ends_here = |e: usize| {
         let (ru, rl) = edge_rows(d, e);
-        rl == r + 1 && (ru == r || d.through[e])
+        rl == r + 1 && !d.elbow[e] && (ru == r || d.through[e])
     };
     let starts_here = |e: usize| {
         let (ru, rl) = edge_rows(d, e);
         ru == r && (rl == r + 1 || d.through[e] || d.elbow[e])
     };
-    let elbow_here = |e: usize| d.elbow[e] && edge_rows(d, e).0 == r;
+    let elbow_here = |e: usize| d.elbow[e] && !d.fan[e] && edge_rows(d, e).0 == r;
     let labelled = (0..d.edges.len()).any(|e| {
         (edges.contains(&e) || ends_here(e) || elbow_here(e)) && d.edges[e].label.is_some()
     });
@@ -1412,6 +1725,10 @@ fn draw(d: &Diagram) -> Result<Vec<String>, String> {
         } else if d.elbow[e] {
             draw_elbow(&mut g, d, e);
         }
+    }
+    // The labels of the channels, once every line they could land on is drawn.
+    for route in &d.routes {
+        draw_side_label(&mut g, d, route, channel_x(d, route));
     }
     // Lines with a chosen side find their way round everything drawn so far, in written
     // order.
@@ -1665,10 +1982,12 @@ fn draw_through(g: &mut Grid, d: &Diagram, e: usize) {
     }
 }
 
-/// An edge that skips rows drawn as an elbow: straight down the upper shape's empty column,
-/// then along the lower shape's row into its side: the middle, or the top corner when two or
-/// more channel lines pass under it into that side. Its label sits beside the line on the
-/// entry row of the region below the upper shape, where a direct edge's would.
+/// An edge drawn as an elbow: straight down the upper shape's empty column, then along the
+/// lower shape's row into its side: the middle, or the top corner when two or more channel
+/// lines pass under it into that side. Elbows from one shape run down the same column and
+/// join where they meet, so the column is a trunk with a branch to each shape. Its label
+/// sits beside the line on the entry row of the region below the upper shape, where a direct
+/// edge's would; the label of a branch sits over its own arm, beside the trunk.
 fn draw_elbow(g: &mut Grid, d: &Diagram, e: usize) {
     let (u, l, au, al) = d.edges[e].vertical(&d.nodes);
     let (upper, lower) = (&d.nodes[u], &d.nodes[l]);
@@ -1707,7 +2026,17 @@ fn draw_elbow(g: &mut Grid, d: &Diagram, e: usize) {
     } else if y != lower.middle() && lower.shape != Shape::Diamond {
         g.set(edge, y, '┬');
     }
-    if let Some(label) = &d.edges[e].label {
+    let Some(label) = &d.edges[e].label else {
+        return;
+    };
+    if d.fan[e] {
+        let at = if left {
+            x + 2
+        } else {
+            x.saturating_sub(1 + label.width())
+        };
+        g.text(at, y - 1, label);
+    } else {
         let plan = region_plan(d, upper.row);
         let row = if plan.levels > 0 || plan.height > 2 {
             top + plan.height - 2
@@ -1718,19 +2047,16 @@ fn draw_elbow(g: &mut Grid, d: &Diagram, e: usize) {
     }
 }
 
-/// An edge routed down (or up) a channel in a gap.
-fn draw_side(g: &mut Grid, d: &Diagram, route: &Route, col: usize) {
-    let (u, l, au, al) = d.edges[route.edge].vertical(&d.nodes);
+/// The rows a channel line leaves its upper shape and enters its lower shape on.
+fn side_rows(d: &Diagram, route: &Route) -> (usize, usize) {
+    let (u, l, _, _) = d.edges[route.edge].vertical(&d.nodes);
     let (upper, lower) = (&d.nodes[u], &d.nodes[l]);
-    // Whether the channel lies left of each shape: the arms may leave to different sides
-    // when the channel runs between their columns.
-    let (upper_left, lower_left) = (gap_left_of(d, u, route.gap), gap_left_of(d, l, route.gap));
     let uy = if route.upper_corner {
         upper.y + upper.h - 1
     } else {
         upper.middle()
     };
-    let under = passing_under(d, l, lower_left);
+    let under = passing_under(d, l, gap_left_of(d, l, route.gap));
     let ly = if route.lower_under && under.len() > 1 && under[0].edge == route.edge {
         lower.middle()
     } else if route.lower_under {
@@ -1740,6 +2066,17 @@ fn draw_side(g: &mut Grid, d: &Diagram, route: &Route, col: usize) {
     } else {
         lower.middle()
     };
+    (uy, ly)
+}
+
+/// An edge routed down (or up) a channel in a gap.
+fn draw_side(g: &mut Grid, d: &Diagram, route: &Route, col: usize) {
+    let (u, l, au, al) = d.edges[route.edge].vertical(&d.nodes);
+    let (upper, lower) = (&d.nodes[u], &d.nodes[l]);
+    // Whether the channel lies left of each shape: the arms may leave to different sides
+    // when the channel runs between their columns.
+    let (upper_left, lower_left) = (gap_left_of(d, u, route.gap), gap_left_of(d, l, route.gap));
+    let (uy, ly) = side_rows(d, route);
     // The cell of the shape's outline the arm meets on row `y`: a diamond's top and bottom
     // rows are a cell narrower on each side than its label rows.
     let boundary = |n: &Node, left: bool, y: usize| match (n.shape, left, n.is_rim(y)) {
@@ -1780,14 +2117,27 @@ fn draw_side(g: &mut Grid, d: &Diagram, route: &Route, col: usize) {
     }
     g.put(col, uy, if upper_left { '┌' } else { '┐' });
     g.put(col, ly, if lower_left { '└' } else { '┘' });
-    if let Some(label) = &d.edges[route.edge].label {
-        let y = uy.midpoint(ly);
-        if route.gap == 0 {
-            g.text(col - 1 - label.width(), y, label);
-        } else {
-            g.text(col + 2, y, label);
-        }
-    }
+}
+
+/// The label of a channel line: beside the channel, half way down it, or on the nearest row
+/// where no line that crosses the channel runs under it.
+fn draw_side_label(g: &mut Grid, d: &Diagram, route: &Route, col: usize) {
+    let Some(label) = &d.edges[route.edge].label else {
+        return;
+    };
+    let (uy, ly) = side_rows(d, route);
+    let at = if route.gap == 0 {
+        col - 1 - label.width()
+    } else {
+        col + 2
+    };
+    let clear =
+        |y: usize| (at..at + label.width()).all(|x| g.cells[y].get(x).is_none_or(|&c| c == ' '));
+    let middle = uy.midpoint(ly);
+    let mut rows: Vec<usize> = (uy + 1..ly).collect();
+    rows.sort_by_key(|&y| y.abs_diff(middle));
+    let y = rows.into_iter().find(|&y| clear(y)).unwrap_or(middle);
+    g.text(at, y, label);
 }
 
 // ----- lines with a chosen side ---------------------------------------------------------
@@ -2364,6 +2714,11 @@ fn draw_tree(nodes: &[TreeNode]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diagram drawn as wide as it comes: no page to fit.
+    fn render(source: &str) -> Result<Vec<String>, String> {
+        super::render(source, None)
+    }
 
     fn joined(lines: &[String]) -> String {
         lines.join("\n")
@@ -2963,13 +3318,468 @@ mod tests {
         println!("{}", joined(&out));
         assert_eq!(out[2], " ╲____╱───┐     ╲____╱");
         assert_eq!(out[11], "  │ E │   └───▶⟨  D?  ⟩");
-        // Two skipping lines from one shape: the first takes the column, the second goes
-        // round.
+        // Two skipping lines from one shape share its column: a trunk with a branch to each,
+        // and each label over its own branch.
         let out = render("a<A?>, b<B?>\n, c<C?>\n, d<D?>\n, f<F?>\na --> b\nb --> c\nc --> d\nd --> f\na --> d | one\na --> f | two")
             .unwrap();
         println!("{}", joined(&out));
-        assert_eq!(out[1], "     ┌──⟨  A?  ⟩───▶⟨  B?  ⟩");
-        assert_eq!(out[12], "     │      └──────▶⟨  D?  ⟩");
-        assert_eq!(out[17], "     └─────────────▶⟨  F?  ⟩");
+        assert_eq!(out[1], "⟨  A?  ⟩───▶⟨  B?  ⟩");
+        assert_eq!(
+            &out[9..17],
+            &[
+                "    │           ▼",
+                "    │ one    ╱‾‾‾‾╲",
+                "    ├──────▶⟨  D?  ⟩",
+                "    │        ╲____╱",
+                "    │           │",
+                "    │           ▼",
+                "    │ two    ╱‾‾‾‾╲",
+                "    └──────▶⟨  F?  ⟩",
+            ]
+        );
+    }
+
+    #[test]
+    fn several_lines_out_of_one_shape_branch_off_a_trunk() {
+        // A case statement: the shapes it leads to are stacked in the next column, and the
+        // column under the question is empty. One trunk runs down it with a branch into the
+        // side of each shape, the one on the very next row included, and each label sits
+        // over its own branch.
+        let src = "q<Which?>, o[Other]\n,a[One]\n,b[Two]\n,c[Three]\nq --> o | zero\nq --> a | one\nq --> b | two\nq --> c";
+        let out = render(src).unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            out,
+            vec![
+                " ╱‾‾‾‾‾‾‾‾╲  zero ┌───────┐",
+                "⟨  Which?  ⟩─────▶│ Other │",
+                " ╲________╱       └───────┘",
+                "      │",
+                "      │",
+                "      │ one        ┌─────┐",
+                "      ├───────────▶│ One │",
+                "      │            └─────┘",
+                "      │",
+                "      │",
+                "      │ two        ┌─────┐",
+                "      ├───────────▶│ Two │",
+                "      │            └─────┘",
+                "      │",
+                "      │",
+                "      │           ┌───────┐",
+                "      └──────────▶│ Three │",
+                "                  └───────┘",
+            ]
+        );
+        // Branches leave the trunk to both sides; the labels of those running left end at
+        // the trunk.
+        let src = ",q<Which?>,\na[Left one],,b[Right one]\nc[Left two],,\n,,d[Right two]\nq --> a | la\nq --> b | rb\nq --> c | lc\nq --> d";
+        let out = render(src).unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            &out[3..],
+            &[
+                "                      │",
+                "                      │",
+                "┌──────────┐       la │ rb      ┌───────────┐",
+                "│ Left one │◀─────────┼────────▶│ Right one │",
+                "└──────────┘          │         └───────────┘",
+                "                      │",
+                "                      │",
+                "┌──────────┐       lc │",
+                "│ Left two │◀─────────┤",
+                "└──────────┘          │",
+                "                      │",
+                "                      │",
+                "                      │         ┌───────────┐",
+                "                      └────────▶│ Right two │",
+                "                                └───────────┘",
+            ]
+        );
+        // A fork to the very next row alone is no tree: it stays on its bus.
+        let out = render(",q<Which?>,\na[Left],,b[Right]\nq --> a | l\nq --> b | r").unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(out[4], "    ┌─────────────┴─────────────┐");
+        assert_eq!(out[6], "    ▼                           ▼");
+    }
+
+    #[test]
+    fn a_trunk_runs_on_into_the_shape_under_it() {
+        // The last case sits straight under the question: the trunk carries on into it, and
+        // its label sits beside the trunk above the arrow head.
+        let src =
+            "q<Which?>,\n,a[One]\n,b[Two]\nz(Otherwise),\nq --> a | 1\nq --> b | 2\nq --> z | else";
+        let out = render(src).unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            out,
+            vec![
+                " ╱‾‾‾‾‾‾‾‾╲",
+                "⟨  Which?  ⟩",
+                " ╲________╱",
+                "      │",
+                "      │",
+                "      │ 1        ┌─────┐",
+                "      ├─────────▶│ One │",
+                "      │          └─────┘",
+                "      │",
+                "      │",
+                "      │ 2        ┌─────┐",
+                "      ├─────────▶│ Two │",
+                "      │          └─────┘",
+                "      │",
+                "      │ else",
+                "      ▼",
+                "╭───────────╮",
+                "│ Otherwise │",
+                "╰───────────╯",
+            ]
+        );
+        // One line to the next row and one straight down are tree enough: no bus, and no
+        // channel round the outside for the line down.
+        let out =
+            render("q<Met?>,\n,a<Lift?>\n,b[Ex]\nz<Seen?>,\nq --> a | No\nq --> z | Yes\na --> b")
+                .unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            &out[3..8],
+            &[
+                "     │",
+                "     │",
+                "     │ No       ╱‾‾‾‾‾‾‾╲",
+                "     ├────────▶⟨  Lift?  ⟩",
+                "     │          ╲_______╱",
+            ]
+        );
+        assert_eq!(&out[13..16], &["     │", "     │ Yes", "     ▼"]);
+    }
+
+    #[test]
+    fn a_line_back_to_the_root_leaves_the_tree_standing() {
+        // "retry" returns from the first case to the question on the row above it. It goes
+        // round by a channel, so it is no bus across the trunk.
+        let src = "q<Which?>,\n,a[One]\n,b[Two]\nq --> a | 1\nq --> b | 2\na --> q | retry";
+        let out = render(src).unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            out,
+            vec![
+                " ╱‾‾‾‾‾‾‾‾╲",
+                "⟨  Which?  ⟩◀────────────┐",
+                " ╲________╱              │",
+                "      │                  │",
+                "      │                  │ retry",
+                "      │                  │",
+                "      │ 1       ┌─────┐  │",
+                "      ├────────▶│ One │──┘",
+                "      │         └─────┘",
+                "      │",
+                "      │",
+                "      │ 2       ┌─────┐",
+                "      └────────▶│ Two │",
+                "                └─────┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_branch_label_has_room_beside_the_trunk() {
+        // The gap widens until the longest label ends a space short of its shape.
+        let out =
+            render("q<Q?>,\n,a[One]\n,b[Two]\nq --> a | A rather long label\nq --> b | Short")
+                .unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            &out[5..],
+            &[
+                "    │ A rather long label ┌─────┐",
+                "    ├────────────────────▶│ One │",
+                "    │                     └─────┘",
+                "    │",
+                "    │",
+                "    │ Short               ┌─────┐",
+                "    └────────────────────▶│ Two │",
+                "                          └─────┘",
+            ]
+        );
+        // The mirror image.
+        let out =
+            render(",q<Q?>\na[One],\nb[Two],\nq --> a | A rather long label\nq --> b | Short")
+                .unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            &out[5..],
+            &[
+                "┌─────┐ A rather long label │",
+                "│ One │◀────────────────────┤",
+                "└─────┘                     │",
+                "                            │",
+                "                            │",
+                "┌─────┐               Short │",
+                "│ Two │◀────────────────────┘",
+                "└─────┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_back_up_keep_off_the_trunk_of_lines_down() {
+        // Lines that all point back up into the shape make a tree of their own.
+        let out = render("q<Loop?>,\n,a[One]\n,b[Two]\na --> q\nb --> q | again").unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            &out[3..],
+            &[
+                "     ▲",
+                "     │",
+                "     │",
+                "     │         ┌─────┐",
+                "     ├─────────│ One │",
+                "     │         └─────┘",
+                "     │",
+                "     │",
+                "     │ again   ┌─────┐",
+                "     └─────────│ Two │",
+                "               └─────┘",
+            ]
+        );
+        // An arrow head up into the shape would say every branch returns: the line back
+        // goes round by a channel, wherever it is written.
+        let out = render(
+            "q<Loop?>,\n,a[One]\n,b[Two]\n,c[Three]\nc --> q | back\nq --> a | go\nq --> b | on",
+        )
+        .unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(out[1], "⟨  Loop?  ⟩◀──────────────┐");
+        assert_eq!(out[6], "     ├─────────▶│ One │   │");
+        assert_eq!(out[11], "     └─────────▶│ Two │   │");
+        assert_eq!(out[16], "               │ Three │──┘");
+    }
+
+    #[test]
+    fn a_channel_across_a_tree_keeps_clear_of_its_labels() {
+        // "Jump" has no way from Top to Zed but across the branches. Its channel runs past
+        // the labels of the branches, and its own label moves off the branch it would land
+        // on.
+        let src = "j[J],t[Top],k[K]\nq<Which?>,,\n,,a[One]\n,,b[Two]\nm[M],z[Zed],n[N]\nj --> q\nt --> k\nq --> a | Alpha branch label\nq --> b | Beta\nt --> z | Jump";
+        let out = render(src).unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            &out[9..17],
+            &[
+                "      │                      │",
+                "      │ Alpha branch label   │ Jump            ┌─────┐",
+                "      ├──────────────────────┼────────────────▶│ One │",
+                "      │                      │                 └─────┘",
+                "      │                      │",
+                "      │                      │",
+                "      │ Beta                 │                 ┌─────┐",
+                "      └──────────────────────┼────────────────▶│ Two │",
+            ]
+        );
+        // The mirror image: the labels end at the trunk, right of the channel.
+        let src = "k[K],t[Top],j[J]\n,,q<Which?>\na[One],,\nb[Two],,\nn[N],z[Zed],m[M]\nj --> q\nk --> t\nq --> a | Alpha branch label\nq --> b | Beta\nt --> z | Jump";
+        let out = render(src).unwrap();
+        println!("{}", joined(&out));
+        assert_eq!(
+            &out[9..17],
+            &[
+                "                    │                          │",
+                "┌─────┐             │ Jump  Alpha branch label │",
+                "│ One │◀────────────┼──────────────────────────┤",
+                "└─────┘             │                          │",
+                "                    │                          │",
+                "                    │                          │",
+                "┌─────┐             │                     Beta │",
+                "│ Two │◀────────────┼──────────────────────────┘",
+            ]
+        );
+    }
+
+    /// A diagram drawn for a page `fit` columns wide.
+    fn fitted(source: &str, fit: usize) -> String {
+        joined(&super::render(source, Some(fit)).unwrap())
+    }
+
+    #[test]
+    fn a_diagram_wider_than_the_page_wraps_its_labels() {
+        let src = "\
+a[Take the long road round the lake], b[Wait at the gate until the bell has rung]
+a --> b";
+        let plain = joined(&render(src).unwrap());
+        assert_eq!(
+            plain,
+            "\
+┌───────────────────────────────────┐    ┌──────────────────────────────────────────┐
+│ Take the long road round the lake │───▶│ Wait at the gate until the bell has rung │
+└───────────────────────────────────┘    └──────────────────────────────────────────┘"
+        );
+        // A page it fits leaves it alone.
+        assert_eq!(fitted(src, 85), plain);
+        assert_eq!(fitted(src, 200), plain);
+        // One column short, and the widest label breaks: into two lines of about one length.
+        assert_eq!(
+            fitted(src, 84),
+            "                                         ┌────────────────────────┐
+┌───────────────────────────────────┐    │ Wait at the gate until │
+│ Take the long road round the lake │───▶│   the bell has rung    │
+└───────────────────────────────────┘    └────────────────────────┘"
+        );
+        // A narrower page takes the other label too,
+        assert_eq!(
+            fitted(src, 60),
+            "\
+┌────────────────────┐    ┌────────────────────────┐
+│ Take the long road │    │ Wait at the gate until │
+│   round the lake   │───▶│   the bell has rung    │
+└────────────────────┘    └────────────────────────┘"
+        );
+        // and one narrower still breaks them again: never more than the page needs.
+        assert_eq!(
+            fitted(src, 40),
+            "\
+┌───────────────┐    ┌────────────────┐
+│ Take the long │    │  Wait at the   │
+│  road round   │───▶│ gate until the │
+│   the lake    │    │ bell has rung  │
+└───────────────┘    └────────────────┘"
+        );
+    }
+
+    #[test]
+    fn a_label_is_never_wrapped_below_the_floor() {
+        // Nothing fits ten columns: the labels stop at twelve, the narrowest they go.
+        let src = "\
+a[Take the long road round the lake], b[Wait at the gate until the bell has rung]
+a --> b";
+        let narrowest = "\
+┌───────────┐    ┌─────────────┐
+│ Take the  │    │ Wait at the │
+│ long road │    │ gate until  │
+│ round the │───▶│  the bell   │
+│   lake    │    │  has rung   │
+└───────────┘    └─────────────┘";
+        assert_eq!(fitted(src, 10), narrowest);
+        assert_eq!(fitted(src, 0), narrowest);
+        // A word is never split: one longer than the floor sets the width of its shape.
+        assert_eq!(
+            fitted(
+                "a[An extraordinarily long word is never split], b[Go]\na --> b",
+                10
+            ),
+            "\
+┌─────────────────┐
+│       An        │
+│ extraordinarily │    ┌────┐
+│  long word is   │───▶│ Go │
+│   never split   │    └────┘
+└─────────────────┘"
+        );
+        // Labels that are short already are not touched, however narrow the page.
+        let short = "a[One two], b[Three four]\na --> b";
+        assert_eq!(fitted(short, 5), joined(&render(short).unwrap()));
+    }
+
+    #[test]
+    fn a_written_break_stays_when_the_rest_wraps() {
+        let src = "\
+a[Stop\\nand read every one of these words slowly], b[Then go on to the next]
+a --> b";
+        assert_eq!(
+            fitted(src, 60),
+            "\
+┌───────────────────────┐
+│         Stop          │    ┌────────────────────────┐
+│ and read every one of │───▶│ Then go on to the next │
+│  these words slowly   │    └────────────────────────┘
+└───────────────────────┘"
+        );
+    }
+
+    #[test]
+    fn wrapped_lines_are_evened_out() {
+        assert_eq!(wrap("one two three four", 14), "one two\\nthree four");
+        assert_eq!(wrap("one two three four", 18), "one two three four");
+        assert_eq!(wrap("aaa bbb ccc ddd eee", 12), "aaa bbb ccc\\nddd eee");
+        // Each written line is wrapped by itself, and one that fits is left as written.
+        assert_eq!(
+            wrap("a  b\\none two three four", 14),
+            "a  b\\none two\\nthree four"
+        );
+        // A word wider than the limit is the width the others are filled to.
+        assert_eq!(wrap("a bb ccccccccc dd e", 4), "a bb\\nccccccccc\\ndd e");
+    }
+
+    #[test]
+    fn a_shape_across_several_columns_keeps_the_room_they_give_it() {
+        let src = "\
+t(A title that runs across both of the columns under it and is not held to their limit)
+a[Take the long road round the lake], b[Wait at the gate until the bell has rung]
+t --> a
+t --> b";
+        // The boxes wrap as they do alone; the title over them has both their columns.
+        assert_eq!(
+            fitted(src, 60),
+            "  ╭──────────────────────────────────────────────╮
+  │ A title that runs across both of the columns │
+  │   under it and is not held to their limit    │
+  ╰──────────────────────────────────────────────╯
+                          │
+           ┌──────────────┴────────────┐
+           │                           │
+           ▼                           ▼
+┌────────────────────┐    ┌────────────────────────┐
+│ Take the long road │    │ Wait at the gate until │
+│   round the lake   │    │   the bell has rung    │
+└────────────────────┘    └────────────────────────┘"
+        );
+    }
+
+    #[test]
+    fn a_tree_wraps_each_label_to_the_room_right_of_it() {
+        let src = "\
+diaType: tree
+root[The root]
+.kid[A child whose label is long enough to need wrapping on a narrow page]
+..grand[A grandchild that sits further in and so has less room than its parent]";
+        assert_eq!(
+            fitted(src, 40),
+            "\
+┌──────────┐
+│ The root │
+└─┬────────┘
+  │  ┌───────────────────────────┐
+  │  │  A child whose label is   │
+  └──│    long enough to need    │
+     │ wrapping on a narrow page │
+     └─┬─────────────────────────┘
+       │  ┌───────────────────────────┐
+       │  │  A grandchild that sits   │
+       └──│   further in and so has   │
+          │ less room than its parent │
+          └───────────────────────────┘"
+        );
+        assert_eq!(fitted(src, 200), joined(&render(src).unwrap()));
+    }
+
+    #[test]
+    fn a_label_along_a_row_has_room_across_an_empty_column() {
+        // `a` and `b` are neighbours on their row with a column between them that only the
+        // row under them uses: it and its gaps widen until the label fits between the two.
+        let src = "\
+a[One],,b[Two]
+c[Three],d[4],e[Five]
+a --> b | a label that is long";
+        assert_eq!(
+            joined(&render(src).unwrap()),
+            " ┌─────┐  a label that is long  ┌─────┐
+ │ One │───────────────────────▶│ Two │
+ └─────┘                        └─────┘
+
+
+┌───────┐             ┌───┐    ┌──────┐
+│ Three │             │ 4 │    │ Five │
+└───────┘             └───┘    └──────┘"
+        );
     }
 }
