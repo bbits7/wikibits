@@ -69,6 +69,11 @@ pub struct Editor {
     preferred_col: Option<usize>,
     /// First visual row shown.
     scroll: usize,
+    /// The cursor, the size of the text (lines and bytes) and the size of the text area at
+    /// the last draw that brought the cursor into view. The view follows the cursor only
+    /// when one of them has changed, so the wheel can scroll away from the cursor, which
+    /// then stays where it is, out of sight, until it moves or something is typed.
+    followed: Option<(Pos, usize, usize, u16, u16)>,
     /// Text area from the last draw.
     view: Rect,
     /// Fallback clipboard when the system one is unavailable.
@@ -104,6 +109,7 @@ impl Editor {
             original: text.to_string(),
             preferred_col: None,
             scroll: 0,
+            followed: None,
             view: Rect::default(),
             clipboard: String::new(),
             confirm: false,
@@ -813,10 +819,20 @@ impl Editor {
         let rows = self.rows(width);
         let (cursor_row, cursor_col) = visual_of(&self.lines, &rows, self.cursor);
         let height = area.height.max(1) as usize;
-        if cursor_row < self.scroll {
-            self.scroll = cursor_row;
-        } else if cursor_row >= self.scroll + height {
-            self.scroll = cursor_row + 1 - height;
+        let state = (
+            self.cursor,
+            self.lines.len(),
+            self.lines.iter().map(String::len).sum(),
+            area.width,
+            area.height,
+        );
+        if self.followed != Some(state) {
+            self.followed = Some(state);
+            if cursor_row < self.scroll {
+                self.scroll = cursor_row;
+            } else if cursor_row >= self.scroll + height {
+                self.scroll = cursor_row + 1 - height;
+            }
         }
         self.scroll = self.scroll.min(rows.len().saturating_sub(height));
 
@@ -868,10 +884,17 @@ impl Editor {
             })
             .collect();
         f.render_widget(Paragraph::new(lines), area);
+        // The cursor is drawn only while its row is on show; a pop-up anchored to it keeps
+        // to the nearest edge meanwhile.
         let x = area.x + (cursor_col as u16).min(area.width.saturating_sub(1));
-        let y = area.y + (cursor_row - self.scroll) as u16;
-        self.cursor_screen = Position { x, y };
-        f.set_cursor_position(self.cursor_screen);
+        let row = cursor_row.saturating_sub(self.scroll).min(height - 1);
+        self.cursor_screen = Position {
+            x,
+            y: area.y + row as u16,
+        };
+        if (self.scroll..self.scroll + height).contains(&cursor_row) {
+            f.set_cursor_position(self.cursor_screen);
+        }
     }
 }
 
@@ -1117,6 +1140,69 @@ mod tests {
     }
     fn shift(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::SHIFT)
+    }
+
+    #[test]
+    fn the_wheel_scrolls_away_from_the_cursor_and_a_key_brings_the_view_back() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let mut e = Editor::new(&text);
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        let mut draw = |e: &mut Editor| {
+            let frame = terminal.draw(|f| e.render(f, f.area())).unwrap();
+            let top: String = (0..7).map(|x| frame.buffer[(x, 0)].symbol()).collect();
+            top.trim_end().to_string()
+        };
+        let wheel = |e: &mut Editor, kind| {
+            e.handle_mouse(MouseEvent {
+                kind,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert_eq!(draw(&mut e), "line 0");
+        // Down past the cursor, which stays on the first line, out of sight.
+        for _ in 0..5 {
+            wheel(&mut e, MouseEventKind::ScrollDown);
+        }
+        assert_eq!(draw(&mut e), "line 15");
+        assert_eq!(draw(&mut e), "line 15");
+        assert_eq!(e.cursor(), Pos { line: 0, col: 0 });
+        // No further than the end of the text.
+        for _ in 0..50 {
+            wheel(&mut e, MouseEventKind::ScrollDown);
+        }
+        assert_eq!(draw(&mut e), "line 90");
+        // Moving the cursor brings the view back to it,
+        e.handle_key(key(KeyCode::Down));
+        assert_eq!(draw(&mut e), "line 1");
+        // and so does typing, the cursor being above or below what is on show.
+        wheel(&mut e, MouseEventKind::ScrollDown);
+        wheel(&mut e, MouseEventKind::ScrollDown);
+        assert_eq!(draw(&mut e), "line 7");
+        e.handle_key(key(KeyCode::Delete));
+        assert_eq!(draw(&mut e), "ine 1");
+        for _ in 0..30 {
+            e.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(draw(&mut e), "line 22");
+        wheel(&mut e, MouseEventKind::ScrollUp);
+        wheel(&mut e, MouseEventKind::ScrollUp);
+        wheel(&mut e, MouseEventKind::ScrollUp);
+        wheel(&mut e, MouseEventKind::ScrollUp);
+        assert_eq!(draw(&mut e), "line 10");
+        e.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(draw(&mut e), "line 22");
+        // A click puts the cursor where the view is.
+        wheel(&mut e, MouseEventKind::ScrollDown);
+        wheel(&mut e, MouseEventKind::ScrollDown);
+        wheel(&mut e, MouseEventKind::ScrollDown);
+        wheel(&mut e, MouseEventKind::ScrollDown);
+        wheel(&mut e, MouseEventKind::Down(MouseButton::Left));
+        assert_eq!(draw(&mut e), "line 34");
+        assert_eq!(e.cursor().line, 35);
     }
 
     #[test]
