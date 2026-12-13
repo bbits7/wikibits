@@ -1934,11 +1934,31 @@ impl App {
             _ => 0,
         };
         // `[[#` offers the places on this page as it is being written: its headings, set in
-        // as an outline, and its hidden `{#anchors}`.
-        if let Some(typed) = typed.strip_prefix('#') {
+        // as an outline, and its hidden `{#anchors}`. `[[page#` offers that page's, taking
+        // the best match for a page that is only part typed (`[[gett#` is getting-started).
+        if let Some((page, typed)) = typed.split_once('#') {
+            let current = self.current.clone().unwrap_or_default();
+            let (prefix, id) = if page.trim().is_empty() {
+                (String::new(), Some(current.clone()))
+            } else if let LinkTarget::Page(id) = self.wiki.resolve(&current, page.trim()) {
+                (page.to_string(), Some(id))
+            } else {
+                match self.page_hits(page).into_iter().next() {
+                    Some((target, _)) => match self.wiki.resolve(&current, &target) {
+                        LinkTarget::Page(id) => (target, Some(id)),
+                        _ => (target, None),
+                    },
+                    None => (page.to_string(), None),
+                }
+            };
+            let text = match id {
+                Some(id) if id == current => Some(self.editor.as_ref().unwrap().text()),
+                Some(id) => self.wiki.pages.get(&id).map(|p| p.text.clone()),
+                None => None,
+            };
             let needle = wiki::lower_chars(typed.trim());
             let slug = wiki::heading_slug(typed);
-            let sections = markdown::sections(&self.editor.as_ref().unwrap().text());
+            let sections = text.map(|t| markdown::sections(&t)).unwrap_or_default();
             let top = sections
                 .iter()
                 .filter_map(|(level, _)| (*level > 0).then_some(*level))
@@ -1956,14 +1976,21 @@ impl App {
                         0 => format!("{{#{name}}}"),
                         _ => format!("{}{name}", "  ".repeat((level - top) as usize)),
                     };
-                    (format!("#{name}"), shown)
+                    (format!("{prefix}#{name}"), shown)
                 })
                 .collect();
             let sel = sel.min(hits.len().saturating_sub(1));
             self.complete = Some(Complete { start, hits, sel });
             return;
         }
-        let needle = wiki::lower_chars(&typed);
+        let hits = self.page_hits(&typed);
+        let sel = sel.min(hits.len().saturating_sub(1));
+        self.complete = Some(Complete { start, hits, sel });
+    }
+
+    /// The pages a part-typed link could mean, as `(link target, title)`, best first.
+    fn page_hits(&self, typed: &str) -> Vec<(String, String)> {
+        let needle = wiki::lower_chars(typed);
         let mut hits: Vec<(usize, String, String)> = self
             .wiki
             .pages
@@ -1986,9 +2013,7 @@ impl App {
             .collect();
         hits.sort_by_cached_key(|(rank, title, id)| (*rank, title.to_lowercase(), id.clone()));
         hits.truncate(8);
-        let hits: Vec<(String, String)> = hits.into_iter().map(|(_, t, i)| (i, t)).collect();
-        let sel = sel.min(hits.len().saturating_sub(1));
-        self.complete = Some(Complete { start, hits, sel });
+        hits.into_iter().map(|(_, t, i)| (i, t)).collect()
     }
 
     /// Keys the suggestion list takes before the editor sees them; true if consumed.
@@ -3506,7 +3531,10 @@ mod tests {
     #[test]
     fn a_link_starting_with_a_hash_completes_the_pages_own_sections() {
         let page = "\n# Home\n\n## First part\n\ntext {#spot}\n\n```\n## not one\n```\n\n### Deeper\n\n## Second part\n";
-        let mut app = app_with(&[("index", page), ("other", "# Other")], "sections");
+        let mut app = app_with(
+            &[("index", page), ("other", "# Other\n\n## Far side")],
+            "sections",
+        );
         let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         press(&mut app, KeyCode::Char('e'));
         for c in "[[#".chars() {
@@ -3543,6 +3571,21 @@ mod tests {
                 .starts_with("[[#Second part]]")
         );
         assert!(app.complete.is_none());
+        // `[[page#` lists that page's sections, and a part-typed page is filled in.
+        for c in " [[oth#".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(
+            shown(&app),
+            ["other#Other|Other", "other#Far side|  Far side"]
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        let text = app.editor.as_ref().unwrap().text();
+        assert!(
+            text.starts_with("[[#Second part]] [[other#Far side]]"),
+            "{text}"
+        );
     }
 
     #[test]

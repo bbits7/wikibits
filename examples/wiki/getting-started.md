@@ -41,7 +41,7 @@ press `Enter` to see it full size:
 ## Editing
 
 `e` opens the page's Markdown in a plain editor: type, `Shift`+arrows to select, `Ctrl-C/X/V`,
-`Ctrl-Z/Y`, `[[` suggests pages (`[[#` the sections of this page), `Ctrl-P` inserts an image, `Ctrl-S` saves. `N` creates a page,
+`Ctrl-Z/Y`, `[[` suggests pages (`[[#` the sections of this page, `[[page#` those of another), `Ctrl-P` inserts an image, `Ctrl-S` saves. `N` creates a page,
 `C` a child of the current page, `R` renames, `D` deletes (to `.trash/`).
 
 ## Keys

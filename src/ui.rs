@@ -716,7 +716,7 @@ fn draw_complete(f: &mut Frame, app: &App, area: Rect) {
     const MOST: usize = 10;
     let first = complete.sel.saturating_sub(MOST - 1);
     // A section's id is its own text again (`#Heading`), so only a page's path is shown.
-    let path = |id: &str| if id.starts_with('#') { "" } else { id }.to_string();
+    let path = |id: &str| if id.contains('#') { "" } else { id }.to_string();
     let rows: Vec<(usize, String, String)> = complete
         .hits
         .iter()
@@ -755,7 +755,7 @@ fn draw_complete(f: &mut Frame, app: &App, area: Rect) {
     let lines: Vec<Line> = if rows.is_empty() {
         let none = if editor
             .link_context()
-            .is_some_and(|(_, typed)| typed.starts_with('#'))
+            .is_some_and(|(_, typed)| typed.contains('#'))
         {
             " no matching section"
         } else {
@@ -1194,7 +1194,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ),
         (
             "[[",
-            "suggests pages as you type ([[# this page's sections); Enter / Tab inserts the link",
+            "suggests pages as you type ([[# or [[page# sections); Enter / Tab inserts the link",
         ),
         (
             "Ctrl-P",

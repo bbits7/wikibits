@@ -253,7 +253,7 @@ the view comes back to the cursor when it moves or something is typed. Headings,
 starts the next item (numbers count up, task boxes start unticked); `Enter` on an empty item
 ends the list. `Ctrl-F` finds in the text (`Enter`/`Up` step through matches); `Ctrl-R` then
 asks for a replacement (`Enter` replaces and moves on, `Ctrl-A` replaces all). Typing `[[` pops up matching pages as you type; `Enter` or `Tab` inserts the
-chosen page and closes the link with `]]`. Typing `[[#` lists the sections of the page being edited instead (its headings as an outline, and its hidden `{#anchors}`), for a link to a place on the same page. `Ctrl-P` lists the images in the wiki folder
+chosen page and closes the link with `]]`. Typing `[[#` lists the sections of the page being edited instead (its headings as an outline, and its hidden `{#anchors}`), for a link to a place on the same page, and `[[page#` lists that page's sections (a part-typed page is filled in with its best match: `[[gett#` becomes `getting-started#…`). `Ctrl-P` lists the images in the wiki folder
 (type to filter) and inserts `![name](path)` for the chosen one; pasting an image with `Ctrl-V`
 saves it as `assets/<page>-<n>.png` and inserts the link. After a save or a page delete,
 images no page mentions any more are moved to `.trash/` in the wiki folder (never deleted
