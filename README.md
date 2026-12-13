@@ -87,6 +87,10 @@ The mouse works too: click to open, wheel to scroll (over the pages or related c
 the list without moving the selection; a sideways wheel or trackpad swipe scrolls a wide page
 sideways), right-click to go back.
 
+When a column holds more than fits, its right edge turns into a scroll bar: a solid block on
+the border shows how much is on show and where. Press anywhere on that edge to jump there, or
+drag the block. The editor has one too; like the wheel, it leaves the cursor where it is.
+
 ## Tables and images
 
 A table is drawn with its columns as wide as their widest cell. When that is wider than

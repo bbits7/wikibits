@@ -76,6 +76,8 @@ pub struct Editor {
     followed: Option<(Pos, usize, usize, u16, u16)>,
     /// Text area from the last draw.
     view: Rect,
+    /// Rows of wrapped text at the last draw.
+    total_rows: usize,
     /// Fallback clipboard when the system one is unavailable.
     clipboard: String,
     /// Esc was pressed with unsaved changes: waiting for y / n / Esc.
@@ -111,6 +113,7 @@ impl Editor {
             scroll: 0,
             followed: None,
             view: Rect::default(),
+            total_rows: 0,
             clipboard: String::new(),
             confirm: false,
             cursor_screen: Position::default(),
@@ -639,6 +642,16 @@ impl Editor {
         }
     }
 
+    /// Rows of wrapped text at the last draw, and the first one on show.
+    pub fn scroll_state(&self) -> (usize, usize) {
+        (self.total_rows, self.scroll)
+    }
+
+    /// Show the text from wrapped row `scroll`, leaving the cursor where it is.
+    pub fn scroll_to(&mut self, scroll: usize) {
+        self.scroll = scroll;
+    }
+
     fn pos_at_screen(&self, (x, y): (u16, u16)) -> Option<Pos> {
         let view = self.view;
         if !view.contains(Position { x, y }) {
@@ -835,6 +848,7 @@ impl Editor {
             }
         }
         self.scroll = self.scroll.min(rows.len().saturating_sub(height));
+        self.total_rows = rows.len();
 
         let selection = self.selection();
         let selected = Style::new().add_modifier(Modifier::REVERSED);

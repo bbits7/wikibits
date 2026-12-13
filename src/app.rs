@@ -239,6 +239,75 @@ pub struct Rects {
     pub related: Rect,
     /// The page's path at the right end of the status bar.
     pub page_id: Rect,
+    /// The scroll bar on the right edge of each column; empty when everything fits.
+    pub tree_bar: Bar,
+    pub content_bar: Bar,
+    pub related_bar: Bar,
+}
+
+/// A scroll bar down the right edge of a box: where it is and what it stands for.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bar {
+    /// The cells of the edge the thumb moves in; empty when there is nothing to scroll.
+    pub track: Rect,
+    /// Rows of content in all.
+    pub total: usize,
+    /// Rows on show at once.
+    pub visible: usize,
+}
+
+impl Bar {
+    /// The bar for `total` rows seen `visible` at a time, or an empty one when they all fit.
+    pub fn new(track: Rect, total: usize, visible: usize) -> Self {
+        if total <= visible || track.height == 0 {
+            return Self::default();
+        }
+        Self {
+            track,
+            total,
+            visible,
+        }
+    }
+
+    fn max(&self) -> usize {
+        self.total.saturating_sub(self.visible)
+    }
+
+    fn thumb_len(&self) -> usize {
+        let track = self.track.height as usize;
+        (track * self.visible / self.total.max(1)).clamp(1, track.max(1))
+    }
+
+    /// The thumb's first row within the track and its length, at `scroll`. It touches an
+    /// end of the track only when the content is scrolled all the way there.
+    pub fn thumb(&self, scroll: usize) -> (u16, u16) {
+        let (track, max) = (self.track.height as usize, self.max());
+        if track == 0 || max == 0 {
+            return (0, 0);
+        }
+        let len = self.thumb_len();
+        let free = track - len;
+        let scroll = scroll.min(max);
+        let mut top = (scroll * free + max / 2) / max;
+        if free >= 2 && scroll > 0 && scroll < max {
+            top = top.clamp(1, free - 1);
+        }
+        (top as u16, len as u16)
+    }
+
+    /// The scroll position that puts the middle of the thumb on screen row `row`.
+    pub fn scroll_at(&self, row: u16) -> usize {
+        let (track, max) = (self.track.height as usize, self.max());
+        let len = self.thumb_len();
+        if track <= len || max == 0 {
+            return 0;
+        }
+        let free = track - len;
+        let top = (row.saturating_sub(self.track.y) as usize)
+            .saturating_sub(len / 2)
+            .min(free);
+        (top * max + free / 2) / free
+    }
 }
 
 pub struct Crumb {
@@ -308,6 +377,8 @@ pub struct App {
     pub select: Option<TextSelect>,
     /// Where the left button went down on the page, until it comes up.
     drag_press: Option<(usize, u16)>,
+    /// The column whose scroll bar is being dragged.
+    bar_drag: Option<Focus>,
     /// When and where the last click on the page landed, to spot a double-click.
     last_click: Option<(std::time::Instant, (u16, u16))>,
     /// `[[` context the user dismissed with Esc; do not reopen until it changes.
@@ -370,6 +441,7 @@ impl App {
             report: None,
             select: None,
             drag_press: None,
+            bar_drag: None,
             last_click: None,
             complete_dismissed: None,
             pending_create: None,
@@ -2897,6 +2969,9 @@ impl App {
             self.popup_mouse(mouse);
             return;
         }
+        if self.editor.is_some() && self.bar_mouse(mouse) {
+            return;
+        }
         if let Some(editor) = &mut self.editor {
             editor.handle_mouse(mouse);
             self.update_complete();
@@ -2941,6 +3016,9 @@ impl App {
                 MouseEventKind::ScrollUp => self.search_move(-1),
                 _ => {}
             }
+            return;
+        }
+        if self.bar_mouse(mouse) {
             return;
         }
         let (x, y) = (mouse.column, mouse.row);
@@ -3043,6 +3121,42 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+impl App {
+    /// A press or drag on a column's scroll bar moves that column to match; true when the
+    /// event was the bar's to take.
+    fn bar_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let bar_of = |rects: &Rects, pane: Focus| match pane {
+            Focus::Tree => rects.tree_bar,
+            Focus::Content => rects.content_bar,
+            Focus::Related => rects.related_bar,
+        };
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let at = (mouse.column, mouse.row).into();
+                self.bar_drag = [Focus::Tree, Focus::Content, Focus::Related]
+                    .into_iter()
+                    .find(|pane| bar_of(&self.rects, *pane).track.contains(at));
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {}
+            MouseEventKind::Up(MouseButton::Left) => return self.bar_drag.take().is_some(),
+            _ => return false,
+        }
+        let Some(pane) = self.bar_drag else {
+            return false;
+        };
+        let scroll = bar_of(&self.rects, pane).scroll_at(mouse.row);
+        match pane {
+            Focus::Tree => self.tree_scroll = scroll,
+            Focus::Related => self.related_scroll = scroll,
+            Focus::Content => match &mut self.editor {
+                Some(editor) => editor.scroll_to(scroll),
+                None => self.scroll = scroll,
+            },
+        }
+        true
     }
 }
 
@@ -3176,6 +3290,79 @@ impl markdown::Context for RenderCtx<'_> {
 mod tests {
     use super::*;
     use crate::wiki::relative_path;
+
+    #[test]
+    fn a_scroll_bar_is_empty_when_everything_fits() {
+        let track = Rect::new(10, 2, 1, 10);
+        assert_eq!(Bar::new(track, 10, 10), Bar::default());
+        assert_eq!(Bar::new(track, 0, 10), Bar::default());
+        assert_eq!(Bar::new(Rect::new(10, 2, 1, 0), 50, 10), Bar::default());
+        assert_eq!(Bar::default().thumb(3), (0, 0));
+        assert_eq!(Bar::default().scroll_at(3), 0);
+    }
+
+    #[test]
+    fn the_thumb_shows_how_much_is_on_show_and_where() {
+        let bar = Bar::new(Rect::new(10, 2, 1, 10), 40, 10);
+        // A quarter of the rows are on show: a thumb of 2 in a track of 10.
+        assert_eq!(bar.thumb(0), (0, 2));
+        assert_eq!(bar.thumb(30), (8, 2));
+        assert_eq!(bar.thumb(999), (8, 2));
+        // It leaves an end only once scrolled, and reaches the other only at the end.
+        assert_eq!(bar.thumb(1), (1, 2));
+        assert_eq!(bar.thumb(29), (7, 2));
+        assert_eq!(bar.thumb(15), (4, 2));
+        // However long the content, there is a thumb to take hold of.
+        assert_eq!(Bar::new(Rect::new(0, 0, 1, 5), 10_000, 5).thumb(0), (0, 1));
+    }
+
+    #[test]
+    fn a_press_on_the_track_scrolls_to_that_place() {
+        let bar = Bar::new(Rect::new(10, 2, 1, 10), 40, 10);
+        assert_eq!(bar.scroll_at(0), 0); // above the track
+        assert_eq!(bar.scroll_at(2), 0);
+        assert_eq!(bar.scroll_at(11), 30);
+        assert_eq!(bar.scroll_at(99), 30); // below it
+        // Where the press lands, the thumb is drawn.
+        for row in 3..=11 {
+            let (top, len) = bar.thumb(bar.scroll_at(row));
+            assert!((top..top + len).contains(&(row - 2)), "row {row}");
+        }
+    }
+
+    #[test]
+    fn dragging_a_scroll_bar_scrolls_its_column_and_nothing_else() {
+        let text = (0..100)
+            .map(|i| format!("line {i}\n\n"))
+            .collect::<String>();
+        let mut app = app_with(&[("index", &format!("# Home\n\n{text}"))], "bar");
+        let rendered = app.rendered.as_ref().unwrap().lines.len();
+        app.content_height = 10;
+        app.rects.content = Rect::new(30, 2, 40, 10);
+        app.rects.content_bar = Bar::new(Rect::new(71, 2, 1, 10), rendered, 10);
+        let mouse = |kind, row| MouseEvent {
+            kind,
+            column: 71,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 11));
+        assert_eq!(app.scroll, app.max_scroll());
+        // The drag carries on outside the track, and selects no text.
+        app.handle_mouse(MouseEvent {
+            column: 40,
+            ..mouse(MouseEventKind::Drag(MouseButton::Left), 2)
+        });
+        assert_eq!(app.scroll, 0);
+        assert!(app.select.is_none());
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2));
+        // Once let go, a drag is a text selection again.
+        app.handle_mouse(MouseEvent {
+            column: 40,
+            ..mouse(MouseEventKind::Drag(MouseButton::Left), 8)
+        });
+        assert_eq!(app.scroll, 0);
+    }
 
     fn app_with(pages: &[(&str, &str)], name: &str) -> App {
         let dir = std::env::temp_dir().join(format!("wikibits-app-{name}-{}", std::process::id()));

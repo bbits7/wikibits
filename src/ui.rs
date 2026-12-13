@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui_image::Image;
 use ratatui_image::sliced::SlicedImage;
 
-use crate::app::{App, Focus, Prompt, RelatedRow, ReportRow, TreeKind};
+use crate::app::{App, Bar, Focus, Prompt, RelatedRow, ReportRow, TreeKind};
 use crate::markdown::{EXTERNAL_LINK, FRAME, Item, MISSING_LINK, PAGE_LINK};
 
 const ACCENT: Color = Color::Cyan;
@@ -28,12 +28,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     if app.hide_tree {
         app.rects.tree = Rect::default();
+        app.rects.tree_bar = Bar::default();
     } else {
         draw_tree(f, app, tree);
     }
     draw_content(f, app, content);
     if app.hide_related {
         app.rects.related = Rect::default();
+        app.rects.related_bar = Bar::default();
     } else {
         draw_related(f, app, related);
     }
@@ -131,6 +133,43 @@ fn column(area: Rect) -> (Rect, Rect) {
     (title, boxed)
 }
 
+/// Turn the right edge of the box `boxed` into a scroll bar when its `total` rows do not fit
+/// in the `visible` ones: a solid thumb on the border line, sized and placed to match.
+/// Returns the bar for the mouse, empty when everything fits.
+fn scroll_bar(
+    f: &mut Frame,
+    boxed: Rect,
+    total: usize,
+    visible: usize,
+    scroll: usize,
+    focused: bool,
+) -> Bar {
+    // The corners stay; the bar runs down the edge between them.
+    let track = Rect {
+        x: boxed.x + boxed.width.saturating_sub(1),
+        y: boxed.y + 1,
+        width: 1,
+        height: boxed.height.saturating_sub(2),
+    };
+    let bar = Bar::new(track, total, visible);
+    let (top, len) = bar.thumb(scroll);
+    if len > 0 {
+        let style = if focused {
+            Style::new().fg(ACCENT)
+        } else {
+            Style::new().add_modifier(Modifier::DIM)
+        };
+        let thumb = Rect {
+            y: track.y + top,
+            height: len,
+            ..track
+        };
+        let cells: Vec<Line> = (0..len).map(|_| Line::styled("█", style)).collect();
+        f.render_widget(Paragraph::new(cells), thumb);
+    }
+    bar
+}
+
 fn selection_style(focused: bool) -> Style {
     if focused {
         Style::new().add_modifier(Modifier::REVERSED)
@@ -166,6 +205,7 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
         app.tree_drawn_sel = Some(app.tree_sel);
     }
     app.tree_scroll = app.tree_scroll.min(app.tree.len().saturating_sub(height));
+    app.rects.tree_bar = scroll_bar(f, area, app.tree.len(), height, app.tree_scroll, focused);
     let width = inner.width as usize;
     let lines: Vec<Line> = app
         .tree
@@ -214,6 +254,7 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
     let block = pane("", focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
+    app.rects.content_bar = Bar::default();
     if inner.height < 1 {
         return;
     }
@@ -228,6 +269,8 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
 
     if let Some(editor) = &mut app.editor {
         editor.render(f, body);
+        let (total, scroll) = editor.scroll_state();
+        app.rects.content_bar = scroll_bar(f, area, total, body.height as usize, scroll, focused);
         return;
     }
 
@@ -240,6 +283,14 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
     app.scroll = scroll;
     let hscroll = app.hscroll.min(app.max_hscroll());
     app.hscroll = hscroll;
+    app.rects.content_bar = scroll_bar(
+        f,
+        area,
+        rendered.lines.len(),
+        body.height as usize,
+        scroll,
+        focused,
+    );
     let mut lines: Vec<Line> = rendered
         .lines
         .iter()
@@ -420,6 +471,14 @@ fn draw_related(f: &mut Frame, app: &mut App, area: Rect) {
     app.related_scroll = app
         .related_scroll
         .min(app.related.len().saturating_sub(height));
+    app.rects.related_bar = scroll_bar(
+        f,
+        area,
+        app.related.len(),
+        height,
+        app.related_scroll,
+        focused,
+    );
     let width = inner.width as usize;
     let lines: Vec<Line> = app
         .related
@@ -1092,7 +1151,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("", ""),
         (
             "Mouse",
-            "click to open, wheel to scroll, right-click to go back",
+            "click to open, wheel to scroll, drag a scroll bar, right-click to go back",
         ),
     ];
     let lines: Vec<Line> = text
