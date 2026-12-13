@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd,
+};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -239,6 +241,8 @@ struct Cell {
 struct Table {
     rows: Vec<Vec<Cell>>,
     header_rows: usize,
+    /// How each column's cells sit in it, from the colons of the `|:--|:-:|--:|` row.
+    aligns: Vec<Alignment>,
 }
 
 /// `text` with its `{#name}` anchors taken out (a `{#name|text}` leaves its text in place),
@@ -1312,6 +1316,15 @@ impl Renderer<'_> {
             }
         }
         let left = self.prefix_width();
+        // The spaces in front of what a cell draws on a line, `spare` columns narrower than
+        // the cell: none in a left-aligned column, all of them in a right-aligned one.
+        let lead = |p: &Placed, spare: usize| -> usize {
+            match table.aligns.get(p.col) {
+                Some(Alignment::Right) => spare,
+                Some(Alignment::Center) => spare / 2,
+                _ => 0,
+            }
+        };
         // The table line each cell starts on.
         let mut first_line = vec![0usize; placed.len()];
         for (n, &(r, k)) in drawn.iter().enumerate() {
@@ -1325,7 +1338,8 @@ impl Renderer<'_> {
                     if let Some(img) = cell_of(p).image {
                         let slot = &mut self.images[img];
                         slot.line = top;
-                        slot.x = (left + starts[p.col] + 1) as u16;
+                        let spare = span_width(&widths, p).saturating_sub(slot.width as usize + 2);
+                        slot.x = (left + starts[p.col] + lead(p, spare) + 1) as u16;
                     }
                 }
             }
@@ -1354,8 +1368,22 @@ impl Renderer<'_> {
                 }
                 let line = n - first_line[o];
                 let width = span_width(&widths, p);
-                let mut used = 0;
                 let cell = cell_of(p);
+                // How wide this line of the cell is, to set it left, right or in the middle.
+                let used = match cell.image {
+                    Some(img) if line <= self.images[img].height as usize + 1 => {
+                        self.images[img].width as usize + 2
+                    }
+                    Some(_) => 0,
+                    None => wrapped[o]
+                        .get(line)
+                        .map_or(0, |chunks| chunks.iter().map(|c| c.text.width()).sum()),
+                };
+                let before = lead(p, width.saturating_sub(used));
+                if before > 0 {
+                    self.emit(&" ".repeat(before), Style::default(), None);
+                }
+                let used = used + before;
                 if let Some(img) = cell.image {
                     let (w, h) = (
                         self.images[img].width as usize,
@@ -1372,7 +1400,6 @@ impl Renderer<'_> {
                     };
                     if let Some(frame) = frame {
                         self.emit(&frame, FRAME, None);
-                        used = w + 2;
                     }
                 } else if let Some(chunks) = wrapped[o].get(line) {
                     for chunk in chunks {
@@ -1382,7 +1409,6 @@ impl Renderer<'_> {
                             chunk.style
                         };
                         self.emit(&chunk.text, style, chunk.link);
-                        used += chunk.text.width();
                     }
                 }
                 if used < width {
@@ -1629,11 +1655,12 @@ impl Renderer<'_> {
             Tag::Image { dest_url, .. } => {
                 self.image_alt = Some((dest_url.to_string(), String::new()));
             }
-            Tag::Table(_) => {
+            Tag::Table(aligns) => {
                 self.start_block();
                 self.table = Some(Table {
                     rows: Vec::new(),
                     header_rows: 0,
+                    aligns,
                 });
             }
             Tag::TableHead | Tag::TableRow => {
@@ -2181,6 +2208,29 @@ mod tests {
     fn tables_line_up() {
         let r = render("| a | bb |\n|---|---|\n| ccc | d |", 80, 40, &mut Ctx);
         assert_eq!(text(&r), vec!["a   │ bb", "────┼───", "ccc │ d "]);
+    }
+
+    #[test]
+    fn colons_in_the_rule_row_align_a_tables_columns() {
+        let src = "| left | mid | right | plain |\n|:--|:-:|--:|--|\n| a | b | c | d |\n| aaaaaa | bbbbbbb | ccccccc | dddddd |";
+        let r = render(src, 80, 40, &mut Ctx);
+        assert_eq!(
+            text(&r),
+            vec![
+                "left   │   mid   │   right │ plain ",
+                "───────┼─────────┼─────────┼───────",
+                "a      │    b    │       c │ d     ",
+                "aaaaaa │ bbbbbbb │ ccccccc │ dddddd",
+            ]
+        );
+        // Each line of a wrapped cell is set on its own, and a spanning cell goes by the
+        // column it starts in.
+        let src = "| a | b |\n|--:|:-:|\n| one two three four five six | x |\n| wide | << |";
+        let r = render(src, 22, 40, &mut Ctx);
+        let lines = text(&r);
+        assert_eq!(lines[2], "one two three four │ x");
+        assert_eq!(lines[3], "          five six │  ");
+        assert_eq!(lines[5], "                  wide");
     }
 
     #[test]

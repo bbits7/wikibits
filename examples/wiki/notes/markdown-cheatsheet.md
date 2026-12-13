@@ -57,6 +57,15 @@ fn main() {
 | Related | outline, links and backlinks |
 | Breaks | `<br>` or `\n` start<br>a new line\nin a cell |
 
+Colons in the row of dashes align a column: `:--` left (as plain `--` is), `:-:` centred,
+`--:` right.
+
+| Item | Status | Price |
+|:-----|:------:|------:|
+| Coffee beans | in stock | 18.50 |
+| Filter papers | sold out | 4.25 |
+| Grinder | in stock | 129.00 |
+
 ## Diagrams
 
 A ```diaBits block draws a flowchart or a tree with box-drawing characters — no external tools:

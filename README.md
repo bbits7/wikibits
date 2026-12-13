@@ -94,7 +94,10 @@ drag the block. The editor has one too; like the wheel, it leaves the cursor whe
 ## Tables and images
 
 A table is drawn with its columns as wide as their widest cell. When that is wider than
-the page, the widest text columns are squeezed and their text wraps. An image in a table
+the page, the widest text columns are squeezed and their text wraps. Colons in the row of
+dashes under the header set a column's alignment, as in GitHub's Markdown: `|:--|` (or plain
+`|--|`) left, `|:-:|` centred, `|--:|` right. The header cell follows its column, and each
+line of a wrapped cell is set on its own. An image in a table
 cell is drawn in the cell, the row grows to the picture's height, and the text in the other
 cells wraps beside it — a picture on the left and its details on the right:
 

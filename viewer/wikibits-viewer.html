@@ -233,6 +233,8 @@ main.page { padding: 18px clamp(16px, 4vw, 48px) 80px; min-width: 0; container-t
 .content table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
 .content th, .content td { border: 1px solid var(--line); padding: 6px 10px; vertical-align: top; }
 .content th { background: var(--panel); text-align: left; }
+.content th[align="center"], .content td[align="center"] { text-align: center; }
+.content th[align="right"], .content td[align="right"] { text-align: right; }
 .content td img { max-width: min(50cqw, 100%); display: block; }
 .content mark { background: var(--mark); color: inherit; border-radius: 2px; }
 /* Text the page itself highlights with <mark>…</mark>. */
@@ -2704,7 +2706,7 @@ function fixTable(table) {
     let cell;
     if (p.blank || !src || (headerEmpty && p.row === 0)) {
       cell = document.createElement(tag);
-      if (src && src.style.textAlign) cell.style.textAlign = src.style.textAlign;
+      if (src && src.getAttribute("align")) cell.setAttribute("align", src.getAttribute("align"));
     } else if (src.tagName.toLowerCase() !== tag) {
       cell = document.createElement(tag);
       cell.innerHTML = src.innerHTML;
