@@ -66,6 +66,15 @@ Colons in the row of dashes align a column: `:--` left (as plain `--` is), `:-:`
 | Filter papers | sold out | 4.25 |
 | Grinder | in stock | 129.00 |
 
+Cells can span: a cell holding only `^` joins the cell above it, one holding only `<` joins
+the cell to its left, and a cell closed by a doubled pipe (`||`) runs on into the next column.
+
+| Day | Morning | Afternoon |
+|-----|---------|-----------|
+| Monday | Planning | Writing |
+| ^ | Review of the week ||
+| Tuesday | Workshop | < |
+
 ## Diagrams
 
 A ```diaBits block draws a flowchart or a tree with box-drawing characters — no external tools:

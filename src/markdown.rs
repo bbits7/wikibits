@@ -1005,13 +1005,14 @@ impl Renderer<'_> {
         }
         let rows = table.rows.len();
         let marker = |cell: &Cell| -> Option<&'static str> {
-            if cell.image.is_some() {
+            // Only as plain text: in `code` (or bold, or a link) the mark is itself shown.
+            if cell.image.is_some() || cell.chunks.iter().any(|c| c.style != Style::default()) {
                 return None;
             }
             let text: String = cell.chunks.iter().map(|c| c.text.as_str()).collect();
             match text.trim() {
-                "^^" => Some("^^"),
-                "<<" => Some("<<"),
+                "^^" | "^" => Some("^^"),
+                "<<" | "<" => Some("<<"),
                 _ => None,
             }
         };
@@ -2231,6 +2232,31 @@ mod tests {
         assert_eq!(lines[2], "one two three four │ x");
         assert_eq!(lines[3], "          five six │  ");
         assert_eq!(lines[5], "                  wide");
+    }
+
+    #[test]
+    fn cells_span_with_single_marks_and_doubled_pipes() {
+        let long = render(
+            "| a | b | c |\n|---|---|---|\n| 1 | wide | << |\n| ^^ | x | y |",
+            80,
+            40,
+            &mut Ctx,
+        );
+        for src in [
+            "| a | b | c |\n|---|---|---|\n| 1 | wide | < |\n| ^ | x | y |",
+            "| a | b | c |\n|---|---|---|\n| 1 | wide ||\n| ^ | x | y |",
+        ] {
+            assert_eq!(text(&render(src, 80, 40, &mut Ctx)), text(&long), "{src}");
+        }
+        assert_eq!(text(&long)[2], "1 │ wide ");
+        // `|||` spans three columns. A mark written as `code` is shown, not acted on.
+        let r = render(
+            "| a | b | c |\n|---|---|---|\n| all three |||\n| `^` | `<` | `^^` |",
+            80,
+            40,
+            &mut Ctx,
+        );
+        assert_eq!(text(&r)[2..], ["all three ", "^ │ < │ ^^"]);
     }
 
     #[test]

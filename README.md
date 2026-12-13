@@ -111,8 +111,11 @@ A picture in a cell is bounded to half the page width so there is always room fo
 Markdown insists on a header row; leave it empty (`| | |`) and neither it nor the rule under
 it is drawn, so a table can be one row of picture and details.
 
-Cells can span. A cell holding only `^^` merges with the cell above it, and one holding only
-`<<` merges with the cell to its left — so a picture can sit beside two rows of text:
+Cells can span. A cell holding only `^` (or `^^`) merges with the cell above it, and one
+holding only `<` (or `<<`) merges with the cell to its left. A cell closed by a doubled pipe
+spans the next column too, as in MultiMarkdown: `| wide ||` covers two columns, `| wide |||`
+three. To show one of the marks itself, write it as code (`` `^` ``). So a picture can sit
+beside two rows of text:
 
 ```markdown
 | | |

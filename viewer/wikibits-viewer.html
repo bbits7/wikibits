@@ -2048,11 +2048,22 @@ function escapeLinkPipes(text) {
     const trimmed = line.trim();
     if (/^(```|~~~)/.test(trimmed)) inFence = !inFence;
     const tableRow = trimmed.startsWith("|") || trimmed.endsWith("|");
-    if (inFence || !tableRow || !(line.includes("[[") || line.includes("{#"))) return line;
+    if (inFence || !tableRow || !(line.includes("[[") || line.includes("{#") || line.includes("||"))) return line;
     const escapePipes = (body) => body.replace(/(^|[^\\])\|/g, "$1\\|");
-    return line
+    const escaped = line
       .replace(/\[\[([^\[\]]+?)\]\]/g, (m, body) => "[[" + escapePipes(body) + "]]")
       .replace(/\{#([^{}]+?)\}/g, (m, body) => "{#" + escapePipes(body) + "}");
+    // A cell closed by a doubled pipe (| wide ||) spans the next column too: each extra pipe
+    // gets a << cell, which fixTable merges into the cell on its left. Not inside `code`,
+    // nor when the pipe is escaped. Mirrors escape_link_pipes in src/wiki.rs.
+    let out = "", inCode = false;
+    for (let i = 0; i < escaped.length; i++) {
+      const c = escaped[i], wasEscaped = out.endsWith("\\");
+      out += c;
+      if (c === "`") inCode = !inCode;
+      else if (c === "|" && !wasEscaped && !inCode && escaped[i + 1] === "|") out += " << ";
+    }
+    return out;
   }).join("\n");
 }
 
@@ -2655,8 +2666,8 @@ function diagramLines(source, fit) {
   return { html, width: Math.max(0, ...lines.map(diaBits.width)) };
 }
 
-// Cells holding only ^^ merge with the cell above, cells holding only << with the cell to
-// their left; a marker with nothing to merge into is an empty cell. A header row with
+// Cells holding only ^ or ^^ merge with the cell above, cells holding only < or << with the
+// cell to their left; a marker with nothing to merge into is an empty cell. A header row with
 // nothing in it is not drawn. Mirrors end_table in src/markdown.rs.
 function fixTable(table) {
   const grid = [...table.rows].map((tr) => [...tr.cells]);
@@ -2664,9 +2675,10 @@ function fixTable(table) {
   const columns = Math.max(0, ...grid.map((r) => r.length));
   if (!rows || !columns) return;
   const marker = (cell) => {
-    if (!cell || cell.querySelector("img")) return null;
+    // Only as plain text: in `code` (or bold, or a link) the mark is itself shown.
+    if (!cell || cell.children.length) return null;
     const t = cell.textContent.trim();
-    return t === "^^" || t === "<<" ? t : null;
+    return t === "^^" || t === "^" ? "^^" : t === "<<" || t === "<" ? "<<" : null;
   };
   const placed = [];
   const owner = Array.from({ length: rows }, () => new Array(columns).fill(null));

@@ -1215,8 +1215,11 @@ fn extract_links(text: &str) -> Vec<String> {
 /// The pipe of a `[[page|label]]` link or a `{#anchor|text}` would split a table cell, so on
 /// a table row (a line starting or ending with `|`, outside a fenced code block) every such
 /// pipe is escaped (`\|`) before the Markdown is parsed: the table keeps its cells and the
-/// link still parses. Returns the text and the byte offsets (in that text) of the
-/// backslashes added, for `source_offset` to map offsets back.
+/// link still parses. On the same rows a cell closed by a doubled pipe (`| wide ||`, as in
+/// MultiMarkdown) spans the next column too: each extra pipe is given a `<<` cell, the
+/// marker `end_table` merges into the cell on its left (not inside `code`, nor when escaped).
+/// Returns the text and the byte offsets (in that text) of the bytes added, for
+/// `source_offset` to map offsets back.
 pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(text.len());
     let mut added = Vec::new();
@@ -1227,11 +1230,15 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
             in_fence = !in_fence;
         }
         let table_row = trimmed.starts_with('|') || trimmed.ends_with('|');
-        if in_fence || !table_row || !(line.contains("[[") || line.contains("{#")) {
+        if in_fence
+            || !table_row
+            || !(line.contains("[[") || line.contains("{#") || line.contains("||"))
+        {
             out.push_str(line);
             continue;
         }
-        let mut escape = |out: &mut String, body: &str| {
+        let mut in_code = false;
+        let escape = |out: &mut String, added: &mut Vec<usize>, body: &str| {
             let mut escaped = false;
             for c in body.chars() {
                 if c == '|' && !escaped {
@@ -1249,7 +1256,7 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
                 && let Some(close) = inner.find("]]")
             {
                 out.push_str("[[");
-                escape(&mut out, &inner[..close]);
+                escape(&mut out, &mut added, &inner[..close]);
                 out.push_str("]]");
                 rest = &inner[close + 2..];
             } else if let Some(inner) = rest.strip_prefix("{#")
@@ -1257,13 +1264,22 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
                 && !inner[..close].contains('{')
             {
                 out.push_str("{#");
-                escape(&mut out, &inner[..close]);
+                escape(&mut out, &mut added, &inner[..close]);
                 out.push('}');
                 rest = &inner[close + 1..];
             } else {
                 let c = rest.chars().next().unwrap();
+                let escaped = out.ends_with('\\');
                 out.push(c);
                 rest = &rest[c.len_utf8()..];
+                if c == '`' {
+                    in_code = !in_code;
+                } else if c == '|' && !escaped && !in_code && rest.starts_with('|') {
+                    for b in " << ".chars() {
+                        added.push(out.len());
+                        out.push(b);
+                    }
+                }
             }
         }
     }
@@ -1385,6 +1401,17 @@ mod tests {
         assert_eq!(source_offset(&added, 10), 9);
         let links = extract_links("| h |\n|---|\n| [[a/b|that]] and [[c|d]] |\n\n[[e\\|f]]");
         assert_eq!(links, vec!["a/b", "c", "e"]);
+    }
+
+    #[test]
+    fn a_doubled_pipe_becomes_a_cell_that_merges_left() {
+        let (text, added) = escape_link_pipes("| a || b |\n| c |||\n| `x || y` | \\|| z |\nno || row");
+        assert_eq!(
+            text,
+            "| a | << | b |\n| c | << | << |\n| `x || y` | \\|| z |\nno || row"
+        );
+        assert_eq!(added, vec![5, 6, 7, 8, 20, 21, 22, 23, 25, 26, 27, 28]);
+        assert_eq!(source_offset(&added, 10), 6);
     }
 
     #[test]
