@@ -237,6 +237,9 @@ pub struct Rects {
     pub crumbs: Rect,
     pub content: Rect,
     pub related: Rect,
+    /// The « / » buttons that put the pages and the related column away or bring them back.
+    pub tree_toggle: Rect,
+    pub related_toggle: Rect,
     /// The page's path at the right end of the status bar.
     pub page_id: Rect,
     /// The scroll bar on the right edge of each column; empty when everything fits.
@@ -2969,6 +2972,18 @@ impl App {
             self.popup_mouse(mouse);
             return;
         }
+        if self.report.is_none()
+            && self.search.is_none()
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            let at = (mouse.column, mouse.row).into();
+            if self.rects.tree_toggle.contains(at) {
+                return self.toggle_column(Focus::Tree);
+            }
+            if self.rects.related_toggle.contains(at) {
+                return self.toggle_column(Focus::Related);
+            }
+        }
         if self.editor.is_some() && self.bar_mouse(mouse) {
             return;
         }
@@ -3422,6 +3437,39 @@ mod tests {
         let sentence = top(&app);
         app.set_size(41, 10);
         assert_eq!(top(&app)[..20], sentence[..20]);
+    }
+
+    #[test]
+    fn clicking_a_columns_button_puts_it_away_and_brings_it_back() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut app = app_with(&[("index", "# Home")], "column-buttons");
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        // Draw, then click the cell where `glyph` is on the title line.
+        let mut click = |app: &mut App, glyph: &str, nth: usize| {
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let x = (0..120)
+                .filter(|&x| buffer[(x, 0)].symbol() == glyph)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("no {glyph} on the title line"));
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        // « at the end of the pages title puts the pages away; » at the start of Related, that.
+        click(&mut app, "«", 0);
+        assert!(app.hide_tree && !app.hide_related);
+        click(&mut app, "»", 1);
+        assert!(app.hide_tree && app.hide_related);
+        // Both are now at the ends of the page's own title line, and bring the columns back.
+        click(&mut app, "»", 0);
+        assert!(!app.hide_tree && app.hide_related);
+        click(&mut app, "«", 1);
+        assert!(!app.hide_tree && !app.hide_related);
     }
 
     #[test]

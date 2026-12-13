@@ -26,6 +26,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(main);
 
+    app.rects.tree_toggle = Rect::default();
+    app.rects.related_toggle = Rect::default();
     if app.hide_tree {
         app.rects.tree = Rect::default();
         app.rects.tree_bar = Bar::default();
@@ -133,6 +135,52 @@ fn column(area: Rect) -> (Rect, Rect) {
     (title, boxed)
 }
 
+/// Which end of a title line a column's button sits at.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Left,
+    Right,
+}
+
+/// Draw the button that puts a side column away or brings it back (the mouse's `[` and `]`)
+/// at one end of the title line `title`. Returns the cells a click on it lands in (empty when
+/// there is no room) and what is left of the line for the title itself.
+fn toggle_button(f: &mut Frame, title: Rect, end: End, glyph: &'static str) -> (Rect, Rect) {
+    if title.width < 12 {
+        return (Rect::default(), title);
+    }
+    let (x, rest) = match end {
+        End::Left => (
+            title.x,
+            Rect {
+                x: title.x + 2,
+                width: title.width - 2,
+                ..title
+            },
+        ),
+        End::Right => (
+            title.right() - 2,
+            Rect {
+                width: title.width - 3,
+                ..title
+            },
+        ),
+    };
+    let cell = Rect {
+        x,
+        width: 1,
+        ..title
+    };
+    f.render_widget(Paragraph::new(glyph).style(Style::new().fg(ACCENT)), cell);
+    // A cell of slack either side makes it easier to hit.
+    let click = Rect {
+        x: x.saturating_sub(1),
+        width: 3,
+        ..title
+    };
+    (click, rest)
+}
+
 /// Turn the right edge of the box `boxed` into a scroll bar when its `total` rows do not fit
 /// in the `visible` ones: a solid thumb on the border line, sized and placed to match.
 /// Returns the bar for the mouse, empty when everything fits.
@@ -193,6 +241,8 @@ fn keep_visible(scroll: &mut usize, sel: usize, height: usize) {
 fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Tree;
     let (title, area) = column(area);
+    let (click, title) = toggle_button(f, title, End::Right, "«");
+    app.rects.tree_toggle = click;
     f.render_widget(Paragraph::new("Pages").style(title_style(focused)), title);
     let block = pane("", focused);
     let inner = block.inner(area);
@@ -249,7 +299,14 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Content;
-    let (title, area) = column(area);
+    let (mut title, area) = column(area);
+    // A column that is put away leaves its button at the end of this line it went from.
+    if app.hide_tree {
+        (app.rects.tree_toggle, title) = toggle_button(f, title, End::Left, "»");
+    }
+    if app.hide_related {
+        (app.rects.related_toggle, title) = toggle_button(f, title, End::Right, "«");
+    }
     f.render_widget(Paragraph::new(crumbs_title(app, title, focused)), title);
     let block = pane("", focused);
     let inner = block.inner(area);
@@ -457,6 +514,8 @@ fn crumbs_title(app: &mut App, area: Rect, focused: bool) -> Line<'static> {
 fn draw_related(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Related;
     let (title, area) = column(area);
+    let (click, title) = toggle_button(f, title, End::Left, "»");
+    app.rects.related_toggle = click;
     f.render_widget(Paragraph::new("Related").style(title_style(focused)), title);
     let block = pane("", focused);
     let inner = block.inner(area);
@@ -1022,7 +1081,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("Everywhere", ""),
         ("Tab / Shift-Tab", "next / previous column"),
         ("1 2 3", "focus pages / page / related"),
-        ("[  ]", "put away / bring back the pages / related column"),
+        (
+            "[  ]",
+            "put away / bring back the pages / related column (so does clicking « or »)",
+        ),
         ("b  Backspace", "back"),
         ("f", "forward"),
         ("H", "home page"),
