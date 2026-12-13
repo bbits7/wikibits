@@ -60,7 +60,7 @@ kitty or iTerm2 graphics. Files are re-read when they change on disk.
 | Key | Action |
 |-----|--------|
 | `Tab` / `Shift-Tab`, `1` `2` `3` | switch column |
-| `[` / `]` | put away or bring back the pages column / the related column, leaving their room to the page (a wide table or diagram); `1` and `3` bring them back too. With the mouse: click `«` at the end of the **Pages** title or `»` in front of **Related** to put that column away, and the same mark at that end of the page's title line to bring it back |
+| `[` / `]` | put away or bring back the pages column / the related column, leaving their room to the page (a wide table or diagram); `1` and `3` bring them back too. With the mouse: click `«` at the end of the **Pages** title or `»` at the end of the **Related** title to put that column away, and the mark at that end of the page's title line to bring it back |
 | `j` / `k`, arrows, `PgUp` / `PgDn`, `g` / `G` | move / scroll |
 | `Enter` | open the selected page, link or folder; open the selected image full size. On a folder in the pages column (a click does the same): unfold it and show its page; if it is already unfolded and its page is the one on show, or it has no page, fold it |
 | `n` / `p` | select the next / previous link, image or task on the page |

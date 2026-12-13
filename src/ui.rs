@@ -514,7 +514,7 @@ fn crumbs_title(app: &mut App, area: Rect, focused: bool) -> Line<'static> {
 fn draw_related(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Related;
     let (title, area) = column(area);
-    let (click, title) = toggle_button(f, title, End::Left, "»");
+    let (click, title) = toggle_button(f, title, End::Right, "»");
     app.rects.related_toggle = click;
     f.render_widget(Paragraph::new("Related").style(title_style(focused)), title);
     let block = pane("", focused);

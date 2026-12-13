@@ -3460,7 +3460,7 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             });
         };
-        // « at the end of the pages title puts the pages away; » at the start of Related, that.
+        // « at the end of the pages title puts the pages away; » at the end of Related, that.
         click(&mut app, "«", 0);
         assert!(app.hide_tree && !app.hide_related);
         click(&mut app, "»", 1);
