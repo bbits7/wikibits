@@ -104,6 +104,7 @@ pub fn render(markdown: &str, width: u16, height: u16, ctx: &mut dyn Context) ->
         lines: Vec::new(),
         cur: Vec::new(),
         cur_width: 0,
+        cur_prefix: 0,
         at_line_start: true,
         need_blank: false,
         prefixes: Vec::new(),
@@ -342,6 +343,8 @@ struct Renderer<'a> {
     lines: Vec<Line<'static>>,
     cur: Vec<Span<'static>>,
     cur_width: usize,
+    /// How many of the line's first spans are its prefix (indent, quote bar, bullet).
+    cur_prefix: usize,
     at_line_start: bool,
     need_blank: bool,
     /// One continuation prefix per open list item / block quote.
@@ -443,6 +446,7 @@ impl Renderer<'_> {
             *last = first.clone();
         }
         self.cur_width = spans.iter().map(|s| s.width()).sum();
+        self.cur_prefix = spans.len();
         self.cur = spans;
         self.at_line_start = true;
     }
@@ -550,8 +554,7 @@ impl Renderer<'_> {
         for word in text.split_inclusive(' ') {
             let w = word.trim_end().width();
             if !self.at_line_start && self.cur_width + w > self.width {
-                self.trim_trailing_space();
-                self.newline();
+                self.wrap_before(w);
             }
             if self.at_line_start && word.trim().is_empty() {
                 continue;
@@ -577,6 +580,62 @@ impl Renderer<'_> {
                 piece_width += cw;
             }
             self.emit(&piece, style, link);
+        }
+    }
+
+    /// Start a new line for a word `w` columns wide that does not fit on this one. A word is
+    /// what stands between two spaces, however it is styled: when the line ends part-way
+    /// through one (`(` before a link, a link before its `,` or `)`), that part goes to the new
+    /// line too, so the word stays whole. Not when it would not fit there either.
+    fn wrap_before(&mut self, w: usize) {
+        let line = self.lines.len();
+        let mut tail: Vec<(String, Style, Option<usize>)> = Vec::new();
+        let mid_word = self.cur.len() > self.cur_prefix
+            && self.cur.last().is_some_and(|s| !s.content.ends_with(' '));
+        // The last span with a space in it: the word starts after that space.
+        let cut = (self.cur_prefix..self.cur.len())
+            .rev()
+            .find_map(|i| self.cur[i].content.rfind(' ').map(|at| (i, at + 1)));
+        if mid_word && let Some((i, at)) = cut {
+            let prefix: usize = self.cur[..self.cur_prefix].iter().map(|s| s.width()).sum();
+            let width = self.cur[i].content[at..].width()
+                + self.cur[i + 1..].iter().map(|s| s.width()).sum::<usize>();
+            if prefix + width + w <= self.width {
+                let link_of = |links: &[Link], span: usize| {
+                    links.iter().position(|l| l.spans.contains(&(line, span)))
+                };
+                if at < self.cur[i].content.len() {
+                    let link = link_of(&self.links, i);
+                    tail.push((
+                        self.cur[i].content[at..].to_string(),
+                        self.cur[i].style,
+                        link,
+                    ));
+                }
+                for j in i + 1..self.cur.len() {
+                    let link = link_of(&self.links, j);
+                    tail.push((self.cur[j].content.to_string(), self.cur[j].style, link));
+                }
+                for link in &mut self.links {
+                    link.spans.retain(|&(l, span)| !(l == line && span > i));
+                }
+                self.cur.truncate(i + 1);
+                let kept = self.cur[i].content[..at].to_string();
+                self.cur[i].content = kept.into();
+                self.cur_width -= width;
+            }
+        }
+        self.trim_trailing_space();
+        self.newline();
+        for (text, style, link) in tail {
+            self.cur_width += text.width();
+            self.cur.push(Span::styled(text, style));
+            self.at_line_start = false;
+            if let Some(link) = link {
+                self.links[link]
+                    .spans
+                    .push((self.lines.len(), self.cur.len() - 1));
+            }
         }
     }
 
@@ -901,95 +960,114 @@ impl Renderer<'_> {
         }
     }
 
-    /// Word-wrap a cell's chunks into lines no wider than `width`, keeping each chunk's style
-    /// and link. A word longer than the width is broken across lines, so the column stays
+    /// Lay a cell's chunks out in lines no wider than `width`, handing `put` each piece of text
+    /// in turn with the chunk it is from, and `None` where a new line starts. A word is what
+    /// stands between two spaces, however many chunks it is made of (`(`, a link, `,`): it
+    /// wraps whole. A word longer than the width is broken across lines, so the column stays
     /// straight, and a `\n` (from `<br>`) always starts a new line.
-    fn wrap_cell(chunks: &[Chunk], width: usize) -> Vec<Vec<Chunk>> {
-        let mut lines: Vec<Vec<Chunk>> = vec![Vec::new()];
+    fn lay_cell<'a>(
+        chunks: &'a [Chunk],
+        width: usize,
+        put: &mut dyn FnMut(Option<(usize, &'a str)>),
+    ) {
         let mut used = 0usize;
-        for chunk in chunks {
-            for (i, segment) in chunk.text.split('\n').enumerate() {
-                if i > 0 {
-                    if let Some(last) = lines.last_mut().and_then(|l| l.last_mut()) {
-                        last.text = last.text.trim_end().to_string();
-                    }
-                    lines.push(Vec::new());
-                    used = 0;
+        let mut word: Vec<(usize, &'a str)> = Vec::new();
+        let place = |word: &mut Vec<(usize, &'a str)>,
+                     used: &mut usize,
+                     put: &mut dyn FnMut(Option<(usize, &'a str)>)| {
+            let full: usize = word.iter().map(|(_, part)| part.width()).sum();
+            let trailing = word
+                .last()
+                .map_or(0, |(_, part)| part.width() - part.trim_end().width());
+            if full - trailing <= width {
+                if *used > 0 && *used + full - trailing > width {
+                    put(None);
+                    *used = 0;
                 }
-                for word in segment
-                    .split_inclusive(' ')
-                    .flat_map(|word| Self::break_word(word, width))
-                {
-                    let w = word.trim_end().width();
-                    if used > 0 && used + w > width {
-                        if let Some(last) = lines.last_mut().and_then(|l| l.last_mut()) {
-                            last.text = last.text.trim_end().to_string();
-                        }
-                        lines.push(Vec::new());
-                        used = 0;
+                if *used == 0 && full == trailing {
+                    word.clear();
+                    return;
+                }
+                for part in word.drain(..) {
+                    put(Some(part));
+                }
+                *used += full;
+                return;
+            }
+            // Too long for any line: broken where it must be.
+            for (chunk, part) in word.drain(..) {
+                for piece in Self::break_word(part, width) {
+                    let w = piece.trim_end().width();
+                    if *used > 0 && *used + w > width {
+                        put(None);
+                        *used = 0;
                     }
-                    if used == 0 && word.trim().is_empty() {
+                    if *used == 0 && piece.trim().is_empty() {
                         continue;
                     }
-                    let line = lines.last_mut().expect("a line is always open");
-                    match line.last_mut() {
-                        Some(last) if last.style == chunk.style && last.link == chunk.link => {
-                            last.text.push_str(word);
-                        }
-                        _ => line.push(Chunk {
-                            text: word.to_string(),
-                            style: chunk.style,
-                            link: chunk.link,
-                        }),
+                    put(Some((chunk, piece)));
+                    *used += piece.width();
+                }
+            }
+        };
+        for (n, chunk) in chunks.iter().enumerate() {
+            for (i, segment) in chunk.text.split('\n').enumerate() {
+                if i > 0 {
+                    place(&mut word, &mut used, put);
+                    put(None);
+                    used = 0;
+                }
+                for part in segment.split_inclusive(' ') {
+                    word.push((n, part));
+                    if part.ends_with(' ') {
+                        place(&mut word, &mut used, put);
                     }
-                    used += word.width();
                 }
             }
         }
-        if let Some(last) = lines.last_mut().and_then(|l| l.last_mut()) {
-            last.text = last.text.trim_end().to_string();
-        }
+        place(&mut word, &mut used, put);
+    }
+
+    /// Word-wrap a cell's chunks into lines no wider than `width` (see `lay_cell`), keeping
+    /// each chunk's style and link.
+    fn wrap_cell(chunks: &[Chunk], width: usize) -> Vec<Vec<Chunk>> {
+        let mut lines: Vec<Vec<Chunk>> = vec![Vec::new()];
+        let trim = |lines: &mut Vec<Vec<Chunk>>| {
+            if let Some(last) = lines.last_mut().and_then(|l| l.last_mut()) {
+                last.text = last.text.trim_end().to_string();
+            }
+        };
+        Self::lay_cell(chunks, width, &mut |piece| {
+            let Some((n, text)) = piece else {
+                trim(&mut lines);
+                lines.push(Vec::new());
+                return;
+            };
+            let chunk = &chunks[n];
+            let line = lines.last_mut().expect("a line is always open");
+            match line.last_mut() {
+                Some(last) if last.style == chunk.style && last.link == chunk.link => {
+                    last.text.push_str(text);
+                }
+                _ => line.push(Chunk {
+                    text: text.to_string(),
+                    style: chunk.style,
+                    link: chunk.link,
+                }),
+            }
+        });
+        trim(&mut lines);
         lines
     }
 
     /// How many lines `wrap_cell` would wrap the chunks to, without building them.
     fn cell_lines(chunks: &[Chunk], width: usize) -> usize {
-        use unicode_width::UnicodeWidthChar;
-        let (mut lines, mut used) = (1, 0);
-        for chunk in chunks {
-            for (i, segment) in chunk.text.split('\n').enumerate() {
-                if i > 0 {
-                    (lines, used) = (lines + 1, 0);
-                }
-                for word in segment.split_inclusive(' ') {
-                    // Pieces of a word too long for the width, as `break_word` cuts it.
-                    let body = word.trim_end();
-                    let mut pieces = Vec::new();
-                    let mut piece = 0;
-                    for ch in body.chars() {
-                        let w = ch.width().unwrap_or(0);
-                        if piece > 0 && piece + w > width {
-                            pieces.push(piece);
-                            piece = 0;
-                        }
-                        piece += w;
-                    }
-                    let trailing = word.width() - body.width();
-                    let last = pieces.len();
-                    pieces.push(piece);
-                    for (n, w) in pieces.into_iter().enumerate() {
-                        let full = if n == last { w + trailing } else { w };
-                        if used > 0 && used + w > width {
-                            (lines, used) = (lines + 1, 0);
-                        }
-                        if used == 0 && w == 0 {
-                            continue;
-                        }
-                        used += full;
-                    }
-                }
+        let mut lines = 1;
+        Self::lay_cell(chunks, width, &mut |piece| {
+            if piece.is_none() {
+                lines += 1;
             }
-        }
+        });
         lines
     }
 
@@ -2288,6 +2366,42 @@ mod tests {
         let found = sections(src);
         let names: Vec<(u8, &str)> = found.iter().map(|(l, n)| (*l, n.as_str())).collect();
         assert_eq!(names, [(1, "Top"), (0, "top"), (0, "real"), (3, "Deep")]);
+    }
+
+    #[test]
+    fn a_word_made_of_several_styles_wraps_whole() {
+        // The bracket, the link and the comma are one word: none is left behind or sent on
+        // alone, in a table cell or in a paragraph.
+        let src =
+            "| n | where |\n|---|---|\n| 2 | (**3367**, **3371**) and (**3369**, **2702b**) |";
+        let rows = |width: u16| -> Vec<String> {
+            let r = render(src, width, 40, &mut Ctx);
+            text(&r)[2..]
+                .iter()
+                .map(|l| l.trim_end().to_string())
+                .collect()
+        };
+        assert_eq!(rows(21), ["2 │ (3367, 3371) and", "  │ (3369, 2702b)"]);
+        assert_eq!(
+            rows(16),
+            ["2 │ (3367, 3371)", "  │ and (3369,", "  │ 2702b)"]
+        );
+        let r = render(
+            "see (**3367**, **3371**) and [Page B](b.md), then",
+            14,
+            40,
+            &mut Ctx,
+        );
+        assert_eq!(text(&r), ["see (3367,", "3371) and Page", "B, then"]);
+        // The link carried to the new line is still the link's.
+        let spans: Vec<&str> = r.links[0]
+            .spans
+            .iter()
+            .map(|&(line, span)| r.lines[line].spans[span].content.as_ref())
+            .collect();
+        assert_eq!(spans.concat().replace(' ', ""), "PageB");
+        let r = render("> one (**two**) x", 9, 40, &mut Ctx);
+        assert_eq!(text(&r), ["│ one", "│ (two) x"]);
     }
 
     #[test]
