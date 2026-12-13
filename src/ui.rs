@@ -707,19 +707,29 @@ fn draw_image_pick(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Page suggestions for a `[[` link, anchored under (or above) the editor's cursor.
+/// Page suggestions for a `[[` link (the page's own sections for `[[#`), anchored under (or above) the editor's cursor.
 fn draw_complete(f: &mut Frame, app: &App, area: Rect) {
     let (Some(complete), Some(editor)) = (&app.complete, &app.editor) else {
         return;
     };
-    let rows: Vec<String> = complete
+    // A long list (a page's sections) shows the stretch of it the selection is in.
+    const MOST: usize = 10;
+    let first = complete.sel.saturating_sub(MOST - 1);
+    // A section's id is its own text again (`#Heading`), so only a page's path is shown.
+    let path = |id: &str| if id.starts_with('#') { "" } else { id }.to_string();
+    let rows: Vec<(usize, String, String)> = complete
         .hits
         .iter()
-        .map(|(id, title)| format!(" {title}  {id} "))
+        .enumerate()
+        .skip(first)
+        .take(MOST)
+        .map(|(i, (id, title))| (i, format!(" {title}  "), path(id)))
         .collect();
     let width = rows
         .iter()
-        .map(|r| unicode_width::UnicodeWidthStr::width(r.as_str()) as u16)
+        .map(|(_, title, id)| {
+            unicode_width::UnicodeWidthStr::width(format!("{title}{id} ").as_str()) as u16
+        })
         .max()
         .unwrap_or(20)
         .clamp(20, 60)
@@ -743,24 +753,27 @@ fn draw_complete(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Clear, rect);
     f.render_widget(block, rect);
     let lines: Vec<Line> = if rows.is_empty() {
-        vec![Line::styled(
-            " no matching page",
-            Style::new().add_modifier(Modifier::DIM),
-        )]
+        let none = if editor
+            .link_context()
+            .is_some_and(|(_, typed)| typed.starts_with('#'))
+        {
+            " no matching section"
+        } else {
+            " no matching page"
+        };
+        vec![Line::styled(none, Style::new().add_modifier(Modifier::DIM))]
     } else {
-        complete
-            .hits
-            .iter()
-            .enumerate()
-            .map(|(i, (id, title))| {
+        rows.into_iter()
+            .map(|(i, mut text, id)| {
                 let style = if i == complete.sel {
                     Style::new().add_modifier(Modifier::REVERSED)
                 } else {
                     Style::new()
                 };
-                let mut text = format!(" {title}  ");
                 let pad = (inner.width as usize).saturating_sub(
-                    unicode_width::UnicodeWidthStr::width(text.as_str()) + id.len() + 1,
+                    unicode_width::UnicodeWidthStr::width(text.as_str())
+                        + unicode_width::UnicodeWidthStr::width(id.as_str())
+                        + 1,
                 );
                 text.push_str(&" ".repeat(pad));
                 Line::from(vec![
@@ -1181,7 +1194,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ),
         (
             "[[",
-            "suggests pages as you type; Enter / Tab inserts the link",
+            "suggests pages as you type ([[# this page's sections); Enter / Tab inserts the link",
         ),
         (
             "Ctrl-P",

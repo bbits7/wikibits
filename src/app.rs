@@ -1929,6 +1929,40 @@ impl App {
         if self.complete_dismissed == Some(start) {
             return;
         }
+        let sel = match &self.complete {
+            Some(c) if c.start == start => c.sel,
+            _ => 0,
+        };
+        // `[[#` offers the places on this page as it is being written: its headings, set in
+        // as an outline, and its hidden `{#anchors}`.
+        if let Some(typed) = typed.strip_prefix('#') {
+            let needle = wiki::lower_chars(typed.trim());
+            let slug = wiki::heading_slug(typed);
+            let sections = markdown::sections(&self.editor.as_ref().unwrap().text());
+            let top = sections
+                .iter()
+                .filter_map(|(level, _)| (*level > 0).then_some(*level))
+                .min()
+                .unwrap_or(1);
+            let hits: Vec<(String, String)> = sections
+                .into_iter()
+                .filter(|(_, name)| {
+                    needle.is_empty()
+                        || wiki::contains(&wiki::lower_chars(name), &needle).is_some()
+                        || (!slug.is_empty() && wiki::heading_slug(name).contains(&slug))
+                })
+                .map(|(level, name)| {
+                    let shown = match level {
+                        0 => format!("{{#{name}}}"),
+                        _ => format!("{}{name}", "  ".repeat((level - top) as usize)),
+                    };
+                    (format!("#{name}"), shown)
+                })
+                .collect();
+            let sel = sel.min(hits.len().saturating_sub(1));
+            self.complete = Some(Complete { start, hits, sel });
+            return;
+        }
         let needle = wiki::lower_chars(&typed);
         let mut hits: Vec<(usize, String, String)> = self
             .wiki
@@ -1953,10 +1987,7 @@ impl App {
         hits.sort_by_cached_key(|(rank, title, id)| (*rank, title.to_lowercase(), id.clone()));
         hits.truncate(8);
         let hits: Vec<(String, String)> = hits.into_iter().map(|(_, t, i)| (i, t)).collect();
-        let sel = match &self.complete {
-            Some(c) if c.start == start => c.sel.min(hits.len().saturating_sub(1)),
-            _ => 0,
-        };
+        let sel = sel.min(hits.len().saturating_sub(1));
         self.complete = Some(Complete { start, hits, sel });
     }
 
@@ -3470,6 +3501,48 @@ mod tests {
         assert!(!app.hide_tree && app.hide_related);
         click(&mut app, "«", 1);
         assert!(!app.hide_tree && !app.hide_related);
+    }
+
+    #[test]
+    fn a_link_starting_with_a_hash_completes_the_pages_own_sections() {
+        let page = "\n# Home\n\n## First part\n\ntext {#spot}\n\n```\n## not one\n```\n\n### Deeper\n\n## Second part\n";
+        let mut app = app_with(&[("index", page), ("other", "# Other")], "sections");
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char('e'));
+        for c in "[[#".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let shown = |app: &App| -> Vec<String> {
+            let hits = &app.complete.as_ref().unwrap().hits;
+            hits.iter()
+                .map(|(id, shown)| format!("{id}|{shown}"))
+                .collect()
+        };
+        // The outline as written, the hidden anchor where it sits; no pages.
+        assert_eq!(
+            shown(&app),
+            [
+                "#Home|Home",
+                "#First part|  First part",
+                "#spot|{#spot}",
+                "#Deeper|    Deeper",
+                "#Second part|  Second part"
+            ]
+        );
+        // Typing narrows it, by the heading's words or its slug.
+        for c in "second-p".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(shown(&app), ["#Second part|  Second part"]);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.editor
+                .as_ref()
+                .unwrap()
+                .text()
+                .starts_with("[[#Second part]]")
+        );
+        assert!(app.complete.is_none());
     }
 
     #[test]

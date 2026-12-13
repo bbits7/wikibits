@@ -210,6 +210,29 @@ pub fn render_raw(text: &str, width: u16) -> Rendered {
     }
 }
 
+/// The places on a page a `[[#name]]` link can point at, from its source: each heading as
+/// `(level, text)` and each hidden `{#name}` anchor as `(0, name)`, in the order written.
+pub fn sections(text: &str) -> Vec<(u8, String)> {
+    let mut found = Vec::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence {
+            let (shown, _) = strip_anchors(trimmed);
+            if let Some((level, heading)) = source_heading(&shown) {
+                found.push((level, heading));
+            }
+            // An anchor written as `code` is being talked about, not set.
+            let outside_code: String = trimmed.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+            let (_, names) = strip_anchors(&outside_code);
+            found.extend(names.into_iter().map(|name| (0, name)));
+        }
+    }
+    found
+}
+
 /// Level and text of a `# Heading` source line, if it is one.
 fn source_heading(line: &str) -> Option<(u8, String)> {
     let hashes = line.bytes().take_while(|b| *b == b'#').count();
@@ -2257,6 +2280,14 @@ mod tests {
             &mut Ctx,
         );
         assert_eq!(text(&r)[2..], ["all three ", "^ │ < │ ^^"]);
+    }
+
+    #[test]
+    fn a_pages_sections_are_its_headings_and_anchors() {
+        let src = "# Top {#top}\n`{#shown}` but {#real}\n```\n## fenced {#no}\n```\n### Deep";
+        let found = sections(src);
+        let names: Vec<(u8, &str)> = found.iter().map(|(l, n)| (*l, n.as_str())).collect();
+        assert_eq!(names, [(1, "Top"), (0, "top"), (0, "real"), (3, "Deep")]);
     }
 
     #[test]
