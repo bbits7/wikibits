@@ -1427,6 +1427,8 @@ impl Renderer<'_> {
                 _ => 0,
             }
         };
+        // Whether row `r` has a column line left of column `c`: not inside a spanning cell.
+        let divided = |r: usize, c: usize| owner[r][c] != owner[r][c - 1];
         // The table line each cell starts on.
         let mut first_line = vec![0usize; placed.len()];
         for (n, &(r, k)) in drawn.iter().enumerate() {
@@ -1454,8 +1456,12 @@ impl Renderer<'_> {
                     }
                 };
                 let Some(o) = owner else {
-                    if c > 0 {
+                    // Between two rows a column line is drawn only where both rows have
+                    // one: under or over a cell spanning columns it would cut the span off.
+                    if c > 0 && divided(r, c) && divided(r + 1, c) {
                         self.emit(" │ ", DIM, None);
+                    } else if c > 0 {
+                        self.emit("   ", Style::default(), None);
                     }
                     self.emit(&" ".repeat(widths[c]), Style::default(), None);
                     continue;
@@ -1520,11 +1526,21 @@ impl Renderer<'_> {
             self.at_line_start = false;
             self.newline();
             if r + 1 == header_rows && k == Some(heights[r] - 1) && !blank_header {
-                let rule = widths
-                    .iter()
-                    .map(|w| "─".repeat(*w))
-                    .collect::<Vec<_>>()
-                    .join("─┼─");
+                // The rule meets a column line only where there is one: `┴` over a body
+                // cell spanning columns, `┬` under a spanning heading, plain where both span.
+                let mut rule = String::new();
+                for (c, w) in widths.iter().enumerate() {
+                    if c > 0 {
+                        let below = r + 1 < rows && divided(r + 1, c);
+                        rule.push_str(match (divided(r, c), below) {
+                            (true, true) => "─┼─",
+                            (true, false) => "─┴─",
+                            (false, true) => "─┬─",
+                            (false, false) => "───",
+                        });
+                    }
+                    rule.push_str(&"─".repeat(*w));
+                }
                 self.emit(&rule, DIM, None);
                 self.newline();
             }
@@ -2675,5 +2691,54 @@ mod tests {
         let lines = text(&r);
         assert_eq!(lines.len(), 8);
         assert_eq!(lines[7], "             │ o p            ");
+    }
+    #[test]
+    fn column_lines_stop_where_a_cell_spans() {
+        // The rule under the header joins only the column lines there are: none where the
+        // heading and the row under it both span, `┬` and `┴` where one of them does.
+        let r = render(
+            "| a || b | c |\n|---|---|---|---|\n| one || x | y z |\n| p | q | wide ||",
+            80,
+            40,
+            &mut Ctx,
+        );
+        assert_eq!(
+            text(&r),
+            [
+                "a     │ b │ c  ",
+                "──────┼───┼────",
+                "one   │ x │ y z",
+                "p │ q │ wide   "
+            ]
+        );
+        let r = render("| a || b |\n|---|---|---|\n| p | q | r |", 80, 40, &mut Ctx);
+        assert_eq!(text(&r)[1], "──┬───┼──");
+        let r = render(
+            "| a | b | c |\n|---|---|---|\n| wide || r |",
+            80,
+            40,
+            &mut Ctx,
+        );
+        assert_eq!(text(&r)[1], "──┴───┼──");
+        // The blank line between two rows has a column line only where both rows do.
+        let r = render(
+            "| a | b | c |\n|---|---|---|\n| one<br>two | x | y |\n| wide || z |\n| all |||\n| p | q | r |",
+            80,
+            40,
+            &mut Ctx,
+        );
+        assert_eq!(
+            text(&r)[2..],
+            [
+                "one │ x │ y",
+                "two │   │  ",
+                "        │  ",
+                "wide    │ z",
+                "           ",
+                "all        ",
+                "           ",
+                "p   │ q │ r",
+            ]
+        );
     }
 }

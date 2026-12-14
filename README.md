@@ -114,8 +114,9 @@ it is drawn, so a table can be one row of picture and details.
 Cells can span. A cell holding only `^` (or `^^`) merges with the cell above it, and one
 holding only `<` (or `<<`) merges with the cell to its left. A cell closed by a doubled pipe
 spans the next column too, as in MultiMarkdown: `| wide ||` covers two columns, `| wide |||`
-three. To show one of the marks itself, write it as code (`` `^` ``). So a picture can sit
-beside two rows of text:
+three. To show one of the marks itself, write it as code (`` `^` ``). Column lines stop at
+a spanning cell: the rule under the header and the blank line between two rows carry a line
+only where the rows on both sides have one. So a picture can sit beside two rows of text:
 
 ```markdown
 | | |
