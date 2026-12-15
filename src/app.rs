@@ -210,6 +210,8 @@ pub enum RelatedRow {
     Page(String),
     Missing(String),
     External(String),
+    /// An image file a link on the page names.
+    Image(PathBuf),
     /// A heading of the current page (index into `rendered.headings`).
     Heading {
         index: usize,
@@ -566,6 +568,11 @@ impl App {
                 let id = id.clone();
                 self.open(&id, true);
             }
+            LinkTarget::Missing(raw)
+                if wiki::has_image_extension(raw.split('#').next().unwrap_or(raw).trim()) =>
+            {
+                self.status = format!("No image '{raw}' in this wiki");
+            }
             LinkTarget::Missing(raw) => match self.new_page_id(raw) {
                 Some(id) if wiki::is_index_id(&id) => {
                     let folder = wiki::link_target_for(&id);
@@ -578,6 +585,7 @@ impl App {
                 }
                 None => self.status = format!("No page '{raw}', and that is not a page path"),
             },
+            LinkTarget::Image(path) => self.open_image_file(path.clone()),
             LinkTarget::External(url) => {
                 let ok = Command::new("xdg-open")
                     .arg(url)
@@ -740,7 +748,11 @@ impl App {
         let Some(slot) = self.rendered.as_ref().and_then(|r| r.images.get(index)) else {
             return;
         };
-        let path = slot.path.clone();
+        self.open_image_file(slot.path.clone());
+    }
+
+    /// Show an image file full size in the pop-up: an image on the page, or one a link names.
+    fn open_image_file(&mut self, path: PathBuf) {
         let decoded = image::ImageReader::open(&path)
             .ok()
             .and_then(|r| r.with_guessed_format().ok())
@@ -1503,6 +1515,7 @@ impl App {
                     LinkTarget::Page(p) => RelatedRow::Page(p.clone()),
                     LinkTarget::Missing(r) => RelatedRow::Missing(r.clone()),
                     LinkTarget::External(u) => RelatedRow::External(u.clone()),
+                    LinkTarget::Image(path) => RelatedRow::Image(path.clone()),
                 });
                 seen.push(target);
             }
@@ -1540,6 +1553,7 @@ impl App {
                 RelatedRow::Page(id) => self.wiki.title(id),
                 RelatedRow::Missing(raw) => raw.clone(),
                 RelatedRow::External(url) => url.clone(),
+                RelatedRow::Image(path) => self.wiki.shown_path(path),
                 _ => String::new(),
             }
             .to_lowercase()
@@ -1577,6 +1591,7 @@ impl App {
             Some(RelatedRow::Page(id)) => LinkTarget::Page(id.clone()),
             Some(RelatedRow::Missing(raw)) => LinkTarget::Missing(raw.clone()),
             Some(RelatedRow::External(url)) => LinkTarget::External(url.clone()),
+            Some(RelatedRow::Image(path)) => LinkTarget::Image(path.clone()),
             Some(RelatedRow::Heading { index, .. }) => {
                 // Jump so the heading is the first visible line.
                 if let Some(line) = self

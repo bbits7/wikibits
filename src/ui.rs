@@ -559,6 +559,10 @@ fn draw_related(f: &mut Frame, app: &mut App, area: Rect) {
                     format!("  {raw} ?"),
                     MISSING_LINK.remove_modifier(Modifier::UNDERLINED),
                 ),
+                RelatedRow::Image(path) => (
+                    format!("  {}", app.wiki.shown_path(path)),
+                    PAGE_LINK.remove_modifier(Modifier::UNDERLINED),
+                ),
                 RelatedRow::External(url) => (
                     format!("  {url}"),
                     EXTERNAL_LINK.remove_modifier(Modifier::UNDERLINED),

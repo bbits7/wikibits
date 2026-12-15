@@ -22,6 +22,10 @@ kitty or iTerm2 graphics. Files are re-read when they change on disk.
   (`my-wiki-page` shows as "My wiki page").
 - `[[folder/page]]` links to a page by its path from the wiki root, without `.md`,
   and displays that page's title. `[[folder/page|label]]` shows your own text.
+- A link to an image file in the wiki (`[[assets/desk.png|my desk]]`, or
+  `[my desk](assets/desk.png)`; png, jpg, jpeg, gif, webp or bmp) opens the image full size
+  in the same pop-up as an image on the page. The path counts from the page's folder, or
+  from the wiki root. A link to an image that is not there shows as a missing link.
 - `[[folder/page#Heading]]` opens the page scrolled to that heading (its text, any case, or
   its slug: `#my-heading`); `[[#Heading]]` jumps within the current page. `{#name}` anywhere
   in a page is a hidden anchor: it is not drawn, and `[[folder/page#name]]` scrolls to the
@@ -286,7 +290,8 @@ page area when they are too big (never scaled up). Each image sits in a thin fra
 with `n`/`p` (or click it) and press `Enter` to see it at full size in a pop-up. `+`/`-` zoom in
 and out around the middle (`f` fits the whole image on the screen, `0` is back to full size);
 `Ctrl`+wheel or a double-click zooms at the pointer. Pan with `h`/`j`/`k`/`l`, the arrows, the
-mouse wheel or by dragging the image; `Esc` closes it. If images come out the wrong size,
+mouse wheel or by dragging the image; `Esc` closes it. A link to an image file opens the
+same pop-up, without the image being on the page. If images come out the wrong size,
 `wikibits --probe` prints what the terminal reports about protocol and cell size. Inside tmux,
 images are drawn with block characters.
 
@@ -297,7 +302,7 @@ one self-contained file, no server or build step. Open it in a browser and paste
 the wiki's folder (`https://github.com/owner/repo/tree/main/wiki`), or open it as
 `wikibits-viewer.html?wiki=<that link>` to go straight there; `#/folder/page` after it opens
 a page. It shows the same three columns (tree, page, outline / links / backlinks) and follows
-the same rules: titles, `[[links]]`, index pages, `.order`, spanning table cells and diaBits
+the same rules: titles, `[[links]]` (a link to an image opens it over the page), index pages, `.order`, spanning table cells and diaBits
 diagrams, whose labels wrap to the width of the window as they do in the terminal. `s`
 searches, `v` shows the source, `w` the wiki report, `?` the keys.
 

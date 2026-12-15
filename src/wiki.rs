@@ -39,6 +39,8 @@ pub enum LinkTarget {
     Page(String),
     Missing(String),
     External(String),
+    /// An image file in the wiki folder: following the link shows it full size.
+    Image(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +65,32 @@ pub const ORDER_FILE: &str = ".order";
 
 /// Image file extensions the page renderer can show.
 pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+/// Whether `raw`, counted from the folder `dir` (root relative), still ends up under the root
+/// however many `..` it has.
+fn stays_inside(dir: &str, raw: &str) -> bool {
+    let mut depth = dir.split('/').filter(|p| !p.is_empty()).count() as isize;
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a link target names an image file by its extension (`shots/desk.PNG`).
+pub fn has_image_extension(target: &str) -> bool {
+    target.rsplit_once('.').is_some_and(|(_, ext)| {
+        IMAGE_EXTENSIONS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ext))
+    })
+}
 
 pub struct Wiki {
     pub root: PathBuf,
@@ -291,6 +319,12 @@ impl Wiki {
             }
             return LinkTarget::Missing(raw.to_string());
         }
+        if has_image_extension(target) {
+            return match self.image_file(from, target) {
+                Some(path) => LinkTarget::Image(path),
+                None => LinkTarget::Missing(raw.to_string()),
+            };
+        }
         if let Some(stripped) = target.strip_suffix(".md") {
             target = stripped;
         }
@@ -322,6 +356,39 @@ impl Wiki {
             return LinkTarget::Page(id.clone());
         }
         LinkTarget::Missing(raw.to_string())
+    }
+
+    /// A file under the wiki folder as the reader sees it: its path from the root.
+    pub fn shown_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The image file a link or an embed in page `from` names: counted from the page's folder
+    /// first, then from the wiki root. Nothing outside the wiki folder.
+    pub fn image_file(&self, from: &str, raw: &str) -> Option<PathBuf> {
+        let raw = raw.trim().trim_start_matches('/');
+        let from_dir = from.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        [from_dir, ""]
+            .into_iter()
+            .filter(|dir| stays_inside(dir, raw))
+            .map(|dir| {
+                // Without the `..` steps, so the path reads from the root wherever it shows.
+                let mut path = self.root.clone();
+                for part in dir.split('/').chain(raw.split('/')) {
+                    match part {
+                        "" | "." => {}
+                        ".." => {
+                            path.pop();
+                        }
+                        part => path.push(part),
+                    }
+                }
+                path
+            })
+            .find(|p| p.is_file())
     }
 
     /// The page with this exact id, or the page of the folder with this path (`""` is the
@@ -1926,6 +1993,42 @@ mod tests {
             "banana\n",
             "deleted names leave the list"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_to_an_image_file_resolves_to_the_file() {
+        let dir = std::env::temp_dir().join(format!("wikibits-imglink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::create_dir_all(dir.join("notes/pics")).unwrap();
+        fs::write(
+            dir.join("notes/desk.md"),
+            "# Desk\n[[assets/shot.png]] [near](pics/b.JPG) [up](../assets/shot.png) [[gone.png]]",
+        )
+        .unwrap();
+        fs::write(dir.join("assets/shot.png"), b"x").unwrap();
+        fs::write(dir.join("notes/pics/b.JPG"), b"x").unwrap();
+        let wiki = Wiki::load(&dir).unwrap();
+        let image = |p: &str| LinkTarget::Image(wiki.root.join(p));
+        assert_eq!(wiki.resolve("notes/desk", "assets/shot.png"), image("assets/shot.png"));
+        assert_eq!(wiki.resolve("notes/desk", "/assets/shot.png"), image("assets/shot.png"));
+        assert_eq!(wiki.resolve("notes/desk", "pics/b.JPG"), image("notes/pics/b.JPG"));
+        assert_eq!(wiki.resolve("notes/desk", "../assets/shot.png"), image("assets/shot.png"));
+        // A missing image stays a broken link, and nothing outside the wiki folder opens.
+        assert_eq!(
+            wiki.resolve("notes/desk", "gone.png"),
+            LinkTarget::Missing("gone.png".into())
+        );
+        assert_eq!(
+            wiki.resolve("notes/desk", "../../etc/x.png"),
+            LinkTarget::Missing("../../etc/x.png".into())
+        );
+        assert_eq!(
+            wiki.broken_links(),
+            vec![("notes/desk".to_string(), "gone.png".to_string())]
+        );
+        assert_eq!(wiki.shown_path(&wiki.root.join("assets/shot.png")), "assets/shot.png");
         fs::remove_dir_all(&dir).unwrap();
     }
 

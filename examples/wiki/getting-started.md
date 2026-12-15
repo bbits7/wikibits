@@ -38,6 +38,9 @@ press `Enter` to see it full size:
 
 ![A calculator app, as an example image](assets/calcbits.png)
 
+A link to an image file opens it the same way, without drawing it on the page:
+[[assets/calcbits.png|the same picture, as a link]].
+
 ## Editing
 
 `e` opens the page's Markdown in a plain editor: type, `Shift`+arrows to select, `Ctrl-C/X/V`,

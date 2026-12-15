@@ -2204,6 +2204,11 @@ class Wiki {
     let target = raw.split("#")[0].trim();
     // [[#Heading]]: a place on this page.
     if (!target) return raw.startsWith("#") && raw.slice(1).trim() ? { kind: "page", id: from, anchor: raw.slice(1).trim() } : { kind: "missing", raw };
+    // A link to an image file in the wiki: following it shows the image full size.
+    if (IMAGE_EXT.test(target)) {
+      const path = this.resolveAsset(from, target);
+      return path ? { kind: "image", path } : { kind: "missing", raw };
+    }
     if (target.endsWith(".md")) target = target.slice(0, -3);
     target = target.replace(/^\/+|\/+$/g, "");
     // A link to a folder's index page is a link to the folder: [[folder/index]], [[folder]]
@@ -2428,7 +2433,8 @@ const render = {
   slugs: new Map(),
 
   noteLink(target) {
-    const key = target.kind === "page" ? "p:" + target.id : target.kind === "external" ? "e:" + target.url : "m:" + target.raw;
+    const key = target.kind === "page" ? "p:" + target.id : target.kind === "external" ? "e:" + target.url
+      : target.kind === "image" ? "i:" + target.path : "m:" + target.raw;
     if (!this.links.some((l) => l.key === key)) this.links.push({ key, ...target });
   },
 
@@ -2446,7 +2452,11 @@ const render = {
       if (!/^(https?:|mailto:)/i.test(target.url)) return inner;
       return `<a class="external" href="${esc(target.url)}" target="_blank" rel="noopener noreferrer"${title}>${inner}</a>`;
     }
-    return `<a class="missing" title="No page ${esc(target.raw)} in this wiki">${inner}</a>`;
+    if (target.kind === "image") {
+      return `<a class="page-link" href="#" data-image="${esc(target.path)}"${title}>${inner}</a>`;
+    }
+    const what = IMAGE_EXT.test(target.raw.split("#")[0].trim()) ? "image" : "page";
+    return `<a class="missing" title="No ${what} ${esc(target.raw)} in this wiki">${inner}</a>`;
   },
 
   wikiLink(token) {
@@ -3303,6 +3313,7 @@ function drawRelated(id, out) {
       if (l.kind === "page") return `<li><a href="${esc(render.hrefFor({ ...l, anchor: "" }))}" title="${esc(l.id)}">${esc(wiki.title(l.id))}</a></li>`;
       if (l.kind === "external") return /^(https?:|mailto:)/i.test(l.url)
         ? `<li><a class="external" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer" title="${esc(l.url)}">${esc(l.url.replace(/^https?:\/\//, ""))}</a></li>` : "";
+      if (l.kind === "image") return `<li><a href="#" data-image="${esc(l.path)}" title="${esc(l.path)}">${esc(l.path)}</a></li>`;
       return `<li><a class="missing" title="Missing page">${esc(l.raw)}</a></li>`;
     }).join("") + `</ul>`);
   } else parts.push(`<div class="empty">No links</div>`);
@@ -3371,6 +3382,16 @@ function openImage(src, alt) {
   o.classList.remove("hidden");
 }
 
+// A link to an image file opens it in the same overlay as a click on an image on the page.
+async function openImageFile(path) {
+  try { openImage(await state.source.assetUrl(path, state.files), path.slice(path.lastIndexOf("/") + 1)); }
+  catch {
+    const o = $("overlay");
+    o.innerHTML = `<div class="notice error">Cannot open ${esc(path)}</div>`;
+    o.classList.remove("hidden");
+  }
+}
+
 function showHelp() {
   const o = $("overlay");
   const keys = [
@@ -3413,6 +3434,8 @@ function wire() {
     if (e.target.closest("a[href^='#']")) saveScroll();
     const a = e.target.closest("a[data-anchor]");
     if (a) { e.preventDefault(); scrollToAnchor(a.dataset.anchor); }
+    const image = e.target.closest("a[data-image]");
+    if (image) { e.preventDefault(); openImageFile(image.dataset.image); }
     if (!e.target.closest(".search")) $("results").classList.add("hidden");
   });
   const search = $("search");

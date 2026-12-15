@@ -673,7 +673,7 @@ impl Renderer<'_> {
 
     fn link_style(target: &LinkTarget) -> Style {
         match target {
-            LinkTarget::Page(_) => PAGE_LINK,
+            LinkTarget::Page(_) | LinkTarget::Image(_) => PAGE_LINK,
             LinkTarget::Missing(_) => MISSING_LINK,
             LinkTarget::External(_) => EXTERNAL_LINK,
         }
