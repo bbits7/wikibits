@@ -271,7 +271,8 @@ as one row. When the last child is deleted or moved away the empty folder is rem
 page is a plain page again. A folder from before this rule that is left with nothing but
 `index.md` still becomes the plain page `folder.md`, and links written as `[[backlog/index]]`
 are rewritten to `[[backlog]]`. `R` renames or moves the page (type
-the new `folder/name`; every `[[link]]` to it in other pages is rewritten, and emptied folders
+the new `folder/name`, or edit the old one: `←`/`→`, `Home`/`End` and `Ctrl+←`/`Ctrl+→` move
+the cursor, `Backspace`/`Delete` remove beside it; every `[[link]]` to it in other pages is rewritten, and emptied folders
 are removed) and `D` moves it to `.trash/` after a confirmation that mentions how many pages
 link to it.
 

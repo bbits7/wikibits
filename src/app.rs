@@ -392,6 +392,9 @@ pub struct App {
     pub pending_create: Option<String>,
     /// Path typed at the new-page or rename prompt.
     pub new_page: String,
+    /// Where the cursor sits in `new_page`, counted in characters. Anything past the end
+    /// means the end, which is where a prompt opens.
+    new_page_cursor: usize,
     /// Clear the terminal before the next draw (an image may be left on screen).
     pub repaint: bool,
     /// Pages were reordered with Shift+J/K since the last commit; the run of moves is
@@ -451,6 +454,7 @@ impl App {
             complete_dismissed: None,
             pending_create: None,
             new_page: String::new(),
+            new_page_cursor: usize::MAX,
             repaint: false,
             reordered: false,
         };
@@ -2701,6 +2705,52 @@ impl App {
         self.start_find(&query);
     }
 
+    /// The cursor's place in the new-page / rename prompt, in characters from the start.
+    pub fn path_cursor(&self) -> usize {
+        self.new_page_cursor.min(self.new_page.chars().count())
+    }
+
+    /// Byte offset in `new_page` of the character at `at` (its length when past the end).
+    fn path_byte(&self, at: usize) -> usize {
+        self.new_page
+            .char_indices()
+            .nth(at)
+            .map_or(self.new_page.len(), |(byte, _)| byte)
+    }
+
+    fn path_remove(&mut self, at: usize) {
+        let byte = self.path_byte(at);
+        if byte < self.new_page.len() {
+            self.new_page.remove(byte);
+        }
+    }
+
+    /// Start of the path part (between `/`) before the cursor.
+    fn path_word_left(&self) -> usize {
+        let chars: Vec<char> = self.new_page.chars().collect();
+        let mut at = self.path_cursor();
+        while at > 0 && chars[at - 1] == '/' {
+            at -= 1;
+        }
+        while at > 0 && chars[at - 1] != '/' {
+            at -= 1;
+        }
+        at
+    }
+
+    /// End of the path part (between `/`) after the cursor.
+    fn path_word_right(&self) -> usize {
+        let chars: Vec<char> = self.new_page.chars().collect();
+        let mut at = self.path_cursor();
+        while at < chars.len() && chars[at] == '/' {
+            at += 1;
+        }
+        while at < chars.len() && chars[at] != '/' {
+            at += 1;
+        }
+        at
+    }
+
     fn prompt_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match (self.prompt, key.code) {
@@ -2729,11 +2779,39 @@ impl App {
                     None => self.status = "That is not a page path (folder/name)".into(),
                 }
             }
+            (Prompt::NewPage | Prompt::RenamePage, KeyCode::Left) if ctrl => {
+                self.new_page_cursor = self.path_word_left();
+            }
+            (Prompt::NewPage | Prompt::RenamePage, KeyCode::Right) if ctrl => {
+                self.new_page_cursor = self.path_word_right();
+            }
+            (Prompt::NewPage | Prompt::RenamePage, KeyCode::Left) => {
+                self.new_page_cursor = self.path_cursor().saturating_sub(1);
+            }
+            (Prompt::NewPage | Prompt::RenamePage, KeyCode::Right) => {
+                self.new_page_cursor = self.path_cursor() + 1;
+            }
+            (Prompt::NewPage | Prompt::RenamePage, KeyCode::Home) => self.new_page_cursor = 0,
+            (Prompt::NewPage | Prompt::RenamePage, KeyCode::End) => {
+                self.new_page_cursor = usize::MAX;
+            }
             (Prompt::NewPage | Prompt::RenamePage, KeyCode::Backspace) => {
-                self.new_page.pop();
+                let at = self.path_cursor();
+                if at > 0 {
+                    self.path_remove(at - 1);
+                    self.new_page_cursor = at - 1;
+                }
+            }
+            (Prompt::NewPage | Prompt::RenamePage, KeyCode::Delete) => {
+                let at = self.path_cursor();
+                self.path_remove(at);
+                self.new_page_cursor = at;
             }
             (Prompt::NewPage | Prompt::RenamePage, KeyCode::Char(c)) if !ctrl => {
-                self.new_page.push(c)
+                let at = self.path_cursor();
+                let byte = self.path_byte(at);
+                self.new_page.insert(byte, c);
+                self.new_page_cursor = at + 1;
             }
             (Prompt::RenamePage, KeyCode::Enter) => {
                 self.prompt = Prompt::None;
@@ -2830,6 +2908,7 @@ impl App {
             KeyCode::Char('e') => self.start_edit(),
             KeyCode::Char('N') => {
                 self.prompt = Prompt::NewPage;
+                self.new_page_cursor = usize::MAX;
                 // Start in the current page's folder; the user can delete it.
                 self.new_page = self
                     .current
@@ -2842,6 +2921,7 @@ impl App {
                 // A child of the current page: its folder path is the page itself (or the
                 // folder, for a folder's index page).
                 self.prompt = Prompt::NewPage;
+                self.new_page_cursor = usize::MAX;
                 let parent = self.wiki.link_target(self.current.as_deref().unwrap_or(""));
                 self.new_page = if parent == "/" {
                     String::new()
@@ -2851,6 +2931,7 @@ impl App {
             }
             KeyCode::Char('R') if self.current.is_some() => {
                 self.prompt = Prompt::RenamePage;
+                self.new_page_cursor = usize::MAX;
                 self.new_page = self.current.clone().unwrap_or_default();
             }
             KeyCode::Char('D') if self.current.is_some() => self.prompt = Prompt::DeletePage,
@@ -3376,6 +3457,63 @@ impl markdown::Context for RenderCtx<'_> {
 mod tests {
     use super::*;
     use crate::wiki::relative_path;
+
+    #[test]
+    fn the_rename_prompt_is_edited_at_the_cursor() {
+        let dir = std::env::temp_dir().join(format!("wikibits-prompt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("notes")).unwrap();
+        fs::write(dir.join("index.md"), "# Home\n").unwrap();
+        fs::write(dir.join("notes/old-name.md"), "# Old\n").unwrap();
+        let mut app = App::new(
+            Wiki::load(&dir).unwrap(),
+            None,
+            Some("notes/old-name".into()),
+        );
+        let mut press = |app: &mut App, code: KeyCode, mods: KeyModifiers| {
+            app.handle_key(KeyEvent::new(code, mods));
+        };
+        let none = KeyModifiers::NONE;
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::SHIFT);
+        assert_eq!(app.new_page, "notes/old-name");
+        assert_eq!(app.path_cursor(), 14);
+
+        // Back over "-name", then swap "old" for "new".
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Left, none);
+        }
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Backspace, none);
+        }
+        for c in "new".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        assert_eq!(app.new_page, "notes/new-name");
+        assert_eq!(app.path_cursor(), 9);
+
+        // Ctrl+arrows step over a path part; Home, End and Delete do what they say.
+        press(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+        assert_eq!(app.path_cursor(), 6);
+        press(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+        assert_eq!(app.path_cursor(), 0);
+        press(&mut app, KeyCode::Right, KeyModifiers::CONTROL);
+        assert_eq!(app.path_cursor(), 5);
+        press(&mut app, KeyCode::Home, none);
+        press(&mut app, KeyCode::Left, none);
+        press(&mut app, KeyCode::Delete, none);
+        assert_eq!(app.new_page, "otes/new-name");
+        press(&mut app, KeyCode::Char('é'), none);
+        press(&mut app, KeyCode::End, none);
+        press(&mut app, KeyCode::Right, none);
+        press(&mut app, KeyCode::Delete, none);
+        press(&mut app, KeyCode::Char('s'), none);
+        assert_eq!(app.new_page, "éotes/new-names");
+
+        press(&mut app, KeyCode::Enter, none);
+        assert!(dir.join("éotes/new-names.md").is_file());
+        assert!(!dir.join("notes/old-name.md").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_scroll_bar_is_empty_when_everything_fits() {

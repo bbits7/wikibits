@@ -1002,14 +1002,22 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
             "Rename page to (folder/name): "
         };
         let hint = if app.prompt == Prompt::NewPage {
-            "   Enter create  Esc cancel"
+            "   ←/→ move  Enter create  Esc cancel"
         } else {
-            "   Enter rename (links to it are updated)  Esc cancel"
+            "   ←/→ move  Enter rename (links to it are updated)  Esc cancel"
         };
+        // The bar cursor sits between characters, wherever the arrow keys have put it.
+        let split = app
+            .new_page
+            .char_indices()
+            .nth(app.path_cursor())
+            .map_or(app.new_page.len(), |(byte, _)| byte);
+        let (before, after) = app.new_page.split_at(split);
         let line = Line::from(vec![
             Span::styled(label, Style::new().fg(Color::Yellow)),
-            Span::raw(app.new_page.clone()),
+            Span::raw(before.to_string()),
             Span::styled("▏", Style::new().fg(ACCENT)),
+            Span::raw(after.to_string()),
             Span::styled(hint, Style::new().add_modifier(Modifier::DIM)),
         ]);
         f.render_widget(Paragraph::new(line), area);
