@@ -1118,7 +1118,7 @@ fn normalize(path: &str) -> String {
 pub enum LinkKind {
     /// `[[target]]` or `[[target|label]]`.
     Wiki,
-    /// `[label](target)` or `![alt](target)`.
+    /// `[label](target)`, `![alt](target)` or `<img src="target">`.
     Markdown,
 }
 
@@ -1147,12 +1147,28 @@ pub fn rewrite_links(text: &str, replace: impl Fn(LinkKind, &str) -> Option<Stri
         } else if let Some(inner) = rest.strip_prefix("](")
             && let Some(close) = inner.find(')')
         {
-            let target = &inner[..close];
+            // What follows the target stays as written: a "title", or an `=300x200` size.
+            let (target, tail) = match inner[..close].find(char::is_whitespace) {
+                Some(space) if space > 0 => inner[..close].split_at(space),
+                _ => (&inner[..close], ""),
+            };
             out.push_str("](");
             out.push_str(
                 &replace(LinkKind::Markdown, target).unwrap_or_else(|| target.to_string()),
             );
+            out.push_str(tail);
             out.push(')');
+            rest = &inner[close + 1..];
+        } else if let Some(inner) = rest.strip_prefix("src=\"")
+            && let Some(close) = inner.find('"')
+        {
+            // The picture of an `<img src="...">` tag.
+            let target = &inner[..close];
+            out.push_str("src=\"");
+            out.push_str(
+                &replace(LinkKind::Markdown, target).unwrap_or_else(|| target.to_string()),
+            );
+            out.push('"');
             rest = &inner[close + 1..];
         } else {
             let c = rest.chars().next().unwrap();
@@ -1285,6 +1301,11 @@ fn extract_links(text: &str) -> Vec<String> {
 /// link still parses. On the same rows a cell closed by a doubled pipe (`| wide ||`, as in
 /// MultiMarkdown) spans the next column too: each extra pipe is given a `<<` cell, the
 /// marker `end_table` merges into the cell on its left (not inside `code`, nor when escaped).
+/// The pipe of an image's size (`![alt|300x200](pic.png)`) is escaped on those rows too.
+///
+/// On any line, an image's size written after its path (`![alt](pic.png =300x200)`, as in an
+/// Azure DevOps wiki) is put in quotes, which makes it the image's title: the parser would
+/// not take the image for one otherwise.
 /// Returns the text and the byte offsets (in that text) of the bytes added, for
 /// `source_offset` to map offsets back.
 pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
@@ -1297,10 +1318,13 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
             in_fence = !in_fence;
         }
         let table_row = trimmed.starts_with('|') || trimmed.ends_with('|');
-        if in_fence
-            || !table_row
-            || !(line.contains("[[") || line.contains("{#") || line.contains("||"))
-        {
+        let pipes = table_row
+            && (line.contains("[[")
+                || line.contains("{#")
+                || line.contains("||")
+                || line.contains("!["));
+        let sized = line.contains("](") && line.contains(" =");
+        if in_fence || !(pipes || sized) {
             out.push_str(line);
             continue;
         }
@@ -1318,7 +1342,8 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
         };
         let mut rest = line;
         while !rest.is_empty() {
-            if let Some(inner) = rest.strip_prefix("[[")
+            if table_row
+                && let Some(inner) = rest.strip_prefix("[[")
                 && !inner.starts_with('[')
                 && let Some(close) = inner.find("]]")
             {
@@ -1326,7 +1351,33 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
                 escape(&mut out, &mut added, &inner[..close]);
                 out.push_str("]]");
                 rest = &inner[close + 2..];
-            } else if let Some(inner) = rest.strip_prefix("{#")
+            } else if table_row
+                && !in_code
+                && let Some(inner) = rest.strip_prefix("![")
+                && let Some(close) = inner.find("](")
+                && !inner[..close].contains(['[', ']'])
+            {
+                out.push_str("![");
+                escape(&mut out, &mut added, &inner[..close]);
+                rest = &inner[close..];
+            } else if !in_code
+                && let Some(inner) = rest.strip_prefix("](")
+                && let Some(close) = inner.find(')')
+                && let Some(space) = inner[..close].rfind(char::is_whitespace)
+                && let Some(size) = inner[space + 1..close].strip_prefix('=')
+                && ImageSize::parse(size).is_some()
+                && !inner[..space].trim().is_empty()
+            {
+                out.push_str("](");
+                out.push_str(&inner[..=space]);
+                added.push(out.len());
+                out.push('"');
+                out.push_str(&inner[space + 1..close]);
+                added.push(out.len());
+                out.push_str("\")");
+                rest = &inner[close + 1..];
+            } else if table_row
+                && let Some(inner) = rest.strip_prefix("{#")
                 && let Some(close) = inner.find('}')
                 && !inner[..close].contains('{')
             {
@@ -1341,7 +1392,8 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
                 rest = &rest[c.len_utf8()..];
                 if c == '`' {
                     in_code = !in_code;
-                } else if c == '|' && !escaped && !in_code && rest.starts_with('|') {
+                } else if table_row && c == '|' && !escaped && !in_code && rest.starts_with('|')
+                {
                     for b in " << ".chars() {
                         added.push(out.len());
                         out.push(b);
@@ -1351,6 +1403,73 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
         }
     }
     (out, added)
+}
+
+/// The size a page asks for an image to be shown at. Nothing set is the image's own size.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ImageSize {
+    /// Tenths of a percent of the image's own size: `50%` is 500.
+    pub scale: Option<u32>,
+    /// Pixels wide.
+    pub width: Option<u32>,
+    /// Pixels tall.
+    pub height: Option<u32>,
+}
+
+impl ImageSize {
+    /// Largest number taken for a size, in pixels or percent.
+    const MAX: f64 = 20_000.0;
+
+    /// `50%`, `300x200`, `300x` (or just `300`: that wide), `x200` (that tall). A leading `=`
+    /// and a `px` after a number are allowed. `None` when the text is not a size.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        let text = text.strip_prefix('=').unwrap_or(&text).replace("px", "");
+        let text = text.trim();
+        let number = |t: &str| -> Option<f64> {
+            let t = t.trim();
+            if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                return None;
+            }
+            t.parse::<f64>().ok().filter(|n| *n > 0.0 && *n <= Self::MAX)
+        };
+        if let Some(percent) = text.strip_suffix('%') {
+            let scale = (number(percent)? * 10.0).round() as u32;
+            return (scale > 0).then_some(Self {
+                scale: Some(scale),
+                ..Self::default()
+            });
+        }
+        let (width, height) = match text.split_once('x') {
+            Some((w, h)) => (w.trim(), h.trim()),
+            None => (text, ""),
+        };
+        let pixels = |t: &str| match t {
+            "" => Some(None),
+            t => number(t).map(|n| Some((n.round() as u32).max(1))),
+        };
+        let size = Self {
+            scale: None,
+            width: pixels(width)?,
+            height: pixels(height)?,
+        };
+        (size != Self::default()).then_some(size)
+    }
+
+    /// The size in pixels to show an image of `width` x `height` pixels at, or `None` for its
+    /// own size. A percent scales it, a width or a height alone scales it to that, and both
+    /// together stretch it to that shape.
+    pub fn of(&self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let (w, h) = (width.max(1) as f64, height.max(1) as f64);
+        let (w, h) = match (self.scale, self.width, self.height) {
+            (Some(scale), _, _) => (w * scale as f64 / 1000.0, h * scale as f64 / 1000.0),
+            (None, Some(width), Some(height)) => (width as f64, height as f64),
+            (None, Some(width), None) => (width as f64, h * width as f64 / w),
+            (None, None, Some(height)) => (w * height as f64 / h, height as f64),
+            (None, None, None) => return None,
+        };
+        Some(((w.round() as u32).max(1), (h.round() as u32).max(1)))
+    }
 }
 
 /// A link's destination as written: outside a table the parser keeps the backslash of an
@@ -1417,6 +1536,54 @@ pub fn diagram_links(source: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_sizes_are_read_and_worked_out() {
+        let size = |scale, width, height| {
+            Some(ImageSize {
+                scale,
+                width,
+                height,
+            })
+        };
+        assert_eq!(ImageSize::parse("50%"), size(Some(500), None, None));
+        assert_eq!(ImageSize::parse("=12.5 %"), size(Some(125), None, None));
+        assert_eq!(ImageSize::parse("300x200"), size(None, Some(300), Some(200)));
+        assert_eq!(ImageSize::parse("300X"), size(None, Some(300), None));
+        assert_eq!(ImageSize::parse(" 300px "), size(None, Some(300), None));
+        assert_eq!(ImageSize::parse("x200"), size(None, None, Some(200)));
+        for not in ["", "x", "0", "0%", "big", "-5", "3e2", "10x10x10", "photo of x"] {
+            assert_eq!(ImageSize::parse(not), None, "{not}");
+        }
+        let of = |text: &str| ImageSize::parse(text).unwrap().of(400, 200);
+        assert_eq!(of("50%"), Some((200, 100)));
+        assert_eq!(of("250%"), Some((1000, 500)));
+        assert_eq!(of("100x"), Some((100, 50)));
+        assert_eq!(of("x50"), Some((100, 50)));
+        assert_eq!(of("90x300"), Some((90, 300)));
+        assert_eq!(ImageSize::default().of(400, 200), None);
+    }
+
+    #[test]
+    fn a_size_after_an_image_path_becomes_its_title() {
+        let (text, added) = escape_link_pipes("![a](p.png =30x)\n`![a](p.png =30x)` [b](c.md =no)");
+        assert_eq!(text, "![a](p.png \"=30x\")\n`![a](p.png =30x)` [b](c.md =no)");
+        assert_eq!(added, vec![11, 16]);
+        let (text, _) = escape_link_pipes("| ![a|30](p.png) | ![b](q.png =x9) |");
+        assert_eq!(text, "| ![a\\|30](p.png) | ![b](q.png \"=x9\") |");
+    }
+
+    #[test]
+    fn rewriting_a_link_keeps_what_follows_its_target() {
+        let out = rewrite_links(
+            "![a](p.png =30x) [b](p.png \"t\") <img src=\"p.png\" width=\"3\">",
+            |_, raw| (raw == "p.png").then(|| "../p.png".to_string()),
+        );
+        assert_eq!(
+            out,
+            "![a](../p.png =30x) [b](../p.png \"t\") <img src=\"../p.png\" width=\"3\">"
+        );
+    }
 
     #[test]
     fn title_comes_from_a_heading_on_the_first_line() {

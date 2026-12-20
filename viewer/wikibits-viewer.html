@@ -2041,18 +2041,31 @@ function stripFrontMatter(text) {
 // The pipe of a [[page|label]] link would split a table cell, so on a table row (a line
 // starting or ending with |, outside a fenced code block) every such pipe is escaped (\|)
 // before the Markdown is parsed: the table keeps its cells and the link still parses (the
-// wikilink tokenizer drops the backslash).
+// wikilink tokenizer drops the backslash). The pipe of an image's size
+// (![alt|300x200](pic.png)) is escaped on those rows too. On any line, an image's size written
+// after its path (![alt](pic.png =300x200), as in an Azure DevOps wiki) is put in quotes, which
+// makes it the image's title: the parser would not take the image for one otherwise.
 function escapeLinkPipes(text) {
   let inFence = false;
   return text.split("\n").map((line) => {
     const trimmed = line.trim();
     if (/^(```|~~~)/.test(trimmed)) inFence = !inFence;
     const tableRow = trimmed.startsWith("|") || trimmed.endsWith("|");
-    if (inFence || !tableRow || !(line.includes("[[") || line.includes("{#") || line.includes("||"))) return line;
+    const pipes = tableRow && (line.includes("[[") || line.includes("{#") || line.includes("||") || line.includes("!["));
+    const sized = line.includes("](") && line.includes(" =");
+    if (inFence || !(pipes || sized)) return line;
+    // Code spans are left as written: only the text between them is looked at.
+    const outsideCode = (text, change) => text.split("`").map((part, i) => (i % 2 ? part : change(part))).join("`");
+    if (sized) {
+      line = outsideCode(line, (part) => part.replace(/\]\(([^)]*\s)(=[^\s)]+)\)/g, (m, dest, size) =>
+        dest.trim() && parseImageSize(size) ? `](${dest}"${size}")` : m));
+    }
+    if (!pipes) return line;
     const escapePipes = (body) => body.replace(/(^|[^\\])\|/g, "$1\\|");
-    const escaped = line
+    const escaped = outsideCode(line
       .replace(/\[\[([^\[\]]+?)\]\]/g, (m, body) => "[[" + escapePipes(body) + "]]")
-      .replace(/\{#([^{}]+?)\}/g, (m, body) => "{#" + escapePipes(body) + "}");
+      .replace(/\{#([^{}]+?)\}/g, (m, body) => "{#" + escapePipes(body) + "}"),
+      (part) => part.replace(/!\[([^\[\]]*)\]\(/g, (m, body) => "![" + escapePipes(body) + "]("));
     // A cell closed by a doubled pipe (| wide ||) spans the next column too: each extra pipe
     // gets a << cell, which fixTable merges into the cell on its left. Not inside `code`,
     // nor when the pipe is escaped. Mirrors escape_link_pipes in src/wiki.rs.
@@ -2065,6 +2078,71 @@ function escapeLinkPipes(text) {
     }
     return out;
   }).join("\n");
+}
+
+// The size a page asks for an image to be shown at: "50%", "300x200", "300x" (or just "300":
+// that wide), "x200" (that tall). A leading = and a px after a number are allowed. Null when
+// the text is not a size. Mirrors ImageSize::parse in src/wiki.rs.
+function parseImageSize(text) {
+  text = String(text).trim().toLowerCase().replace(/^=/, "").replace(/px/g, "").trim();
+  const number = (t) => {
+    t = t.trim();
+    if (!/^[0-9.]+$/.test(t)) return null;
+    const n = Number(t);
+    return n > 0 && n <= 20000 ? n : null;
+  };
+  if (text.endsWith("%")) {
+    const n = number(text.slice(0, -1));
+    const scale = n === null ? 0 : Math.round(n * 10);
+    return scale > 0 ? { scale, width: null, height: null } : null;
+  }
+  const at = text.indexOf("x");
+  const [w, h] = at < 0 ? [text, ""] : [text.slice(0, at).trim(), text.slice(at + 1).trim()];
+  const pixels = (t) => (t === "" ? null : number(t) === null ? undefined : Math.max(1, Math.round(number(t))));
+  const size = { scale: null, width: pixels(w), height: pixels(h) };
+  if (size.width === undefined || size.height === undefined) return null;
+  return size.width === null && size.height === null ? null : size;
+}
+
+// The size in pixels to show an image of w x h pixels at: a percent scales it, a width or a
+// height alone scales it to that, both together stretch it to that shape. Mirrors
+// ImageSize::of in src/wiki.rs.
+function imageSizeOf(size, w, h) {
+  w = Math.max(1, w); h = Math.max(1, h);
+  let out;
+  if (size.scale) out = [w * size.scale / 1000, h * size.scale / 1000];
+  else if (size.width && size.height) out = [size.width, size.height];
+  else if (size.width) out = [size.width, h * size.width / w];
+  else out = [w * size.height / h, size.height];
+  return out.map((n) => Math.max(1, Math.round(n)));
+}
+
+// What a Markdown image token says: its path, its caption, and the size after the path
+// (which arrives as the title) or closing the alt text (![alt|300x200](pic.png)).
+function imageParts(token) {
+  let alt = token.text || "", title = token.title, size = null;
+  if (title && title.startsWith("=") && parseImageSize(title)) { size = parseImageSize(title); title = null; }
+  const bar = alt.lastIndexOf("|");
+  const altSize = bar < 0 ? null : parseImageSize(alt.slice(bar + 1));
+  if (altSize) { alt = alt.slice(0, bar).trimEnd(); size = size || altSize; }
+  return { href: token.href || "", alt, title, size };
+}
+
+// An <img> tag on its own: its src, its alt and the size its width and height ask for (a
+// number is pixels, a percent is of the image's own size). Mirrors img_tag in src/markdown.rs.
+function imgTag(html) {
+  const m = /^<img(\s[^<>]*?)\/?>$/i.exec(html.trim());
+  if (!m) return null;
+  const attrs = {};
+  for (const a of m[1].matchAll(/([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+)))?/g)) {
+    attrs[a[1].toLowerCase()] = (a[2] ?? a[3] ?? a[4] ?? "").trim();
+  }
+  if (!attrs.src) return null;
+  const w = attrs.width ? parseImageSize(attrs.width) : null;
+  const h = attrs.height ? parseImageSize("x" + attrs.height) : null;
+  let size = w && w.scale ? w : { scale: null, width: w ? w.width : null, height: h ? h.height : null };
+  if (!size.scale && !size.width && !size.height) size = null;
+  return { href: attrs.src, alt: attrs.alt || "", title: null, size };
 }
 
 // What a page is parsed from: its text past the front matter, link pipes escaped.
@@ -2476,15 +2554,16 @@ const render = {
     return s;
   },
 
-  imageHtml(href, alt, title) {
+  imageHtml({ href, alt, title, size }) {
     let src = null, path = null;
     if (/^https?:\/\//i.test(href)) src = href;
     else if (!href.includes("://") && !/^(data|javascript):/i.test(href)) path = this.wiki.resolveAsset(this.pageId, href);
     if (!src && !path) return `<span class="img-missing">[image: ${esc(alt || href)}]</span>`;
     const t = title ? ` title="${esc(title)}"` : "";
     const quick = path ? this.source.assetUrlNow(path) : src;
-    if (quick) return `<img src="${esc(quick)}" alt="${esc(alt)}"${t} loading="lazy">`;
-    return `<img data-path="${esc(path)}" alt="${esc(alt)}"${t}>`;
+    const s = size ? ` data-size="${size.scale || ""},${size.width || ""},${size.height || ""}"` : "";
+    if (quick) return `<img src="${esc(quick)}" alt="${esc(alt)}"${t}${s} loading="lazy">`;
+    return `<img data-path="${esc(path)}" alt="${esc(alt)}"${t}${s}>`;
   },
 };
 
@@ -2500,7 +2579,7 @@ md.use({
       return render.linkHtml(target, this.parser.parseInline(token.tokens), token.title);
     },
     image(token) {
-      return render.imageHtml(token.href || "", token.text || "", token.title);
+      return render.imageHtml(imageParts(token));
     },
     paragraph(token) {
       const t = token.tokens || [];
@@ -2508,8 +2587,8 @@ md.use({
       // A paragraph of nothing but hidden anchors takes no room.
       if (only.length && only.every((x) => x.type === "anchor" && !x.text)) return this.parser.parseInline(only);
       if (only.length === 1 && only[0].type === "image") {
-        const alt = only[0].text || "";
-        return `<figure>${render.imageHtml(only[0].href || "", alt, only[0].title)}${alt ? `<figcaption>${esc(alt)}</figcaption>` : ""}</figure>\n`;
+        const parts = imageParts(only[0]);
+        return `<figure>${render.imageHtml(parts)}${parts.alt ? `<figcaption>${esc(parts.alt)}</figcaption>` : ""}</figure>\n`;
       }
       return `<p>${this.parser.parseInline(t)}</p>\n`;
     },
@@ -2538,6 +2617,9 @@ md.use({
     html(token) {
       if (!token.block && /^<br\s*\/?>$/i.test(token.text.trim())) return "<br>";
       if (token.markTag) return "";
+      const img = imgTag(token.text);
+      if (img && token.block) return `<figure>${render.imageHtml(img)}${img.alt ? `<figcaption>${esc(img.alt)}</figcaption>` : ""}</figure>\n`;
+      if (img) return render.imageHtml(img);
       return token.block ? `<p>${esc(token.text)}</p>\n` : esc(token.text);
     },
     listitem(item) {
@@ -3184,6 +3266,22 @@ function scrollToAnchor(anchor) {
 function hydrateImages(root) {
   root.querySelectorAll("img").forEach((img) => {
     img.addEventListener("click", () => openImage(img.src, img.alt));
+    // The size the page asks for: set as a width and a shape, so the image still shrinks in
+    // that shape when the page is narrower (max-width in the style sheet).
+    if (img.dataset.size) {
+      const [scale, width, height] = img.dataset.size.split(",").map((n) => Number(n) || null);
+      const size = { scale, width, height };
+      const apply = () => {
+        const known = img.naturalWidth > 0 && img.naturalHeight > 0;
+        if (!known && !(width && height)) return;
+        const [w, h] = imageSizeOf(size, img.naturalWidth, img.naturalHeight);
+        img.style.width = w + "px";
+        img.style.height = "auto";
+        img.style.aspectRatio = `${w} / ${h}`;
+      };
+      if (img.complete && img.naturalWidth) apply();
+      else { if (width && height) apply(); img.addEventListener("load", apply); }
+    }
     img.addEventListener("error", () => {
       const span = document.createElement("span");
       span.className = "img-missing";

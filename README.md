@@ -286,8 +286,25 @@ inside it, so they keep pointing at the same files.
 
 ## Images
 
-Images render through the terminal's graphics protocol (sixel in foot), scaled down to fit the
-page area when they are too big (never scaled up). Each image sits in a thin frame; select it
+Images render through the terminal's graphics protocol (sixel in foot), at their own size,
+scaled down to fit the page area when they are too big. A page can ask for another size, in
+any of three ways:
+
+| Size | After the path | In the alt text | As HTML |
+|---|---|---|---|
+| half the image's own size | `![desk](desk.png =50%)` | `![desk\|50%](desk.png)` | `<img src="desk.png" width="50%">` |
+| 300 pixels wide | `![desk](desk.png =300x)` | `![desk\|300x](desk.png)` | `<img src="desk.png" width="300">` |
+| 200 pixels tall | `![desk](desk.png =x200)` | `![desk\|x200](desk.png)` | `<img src="desk.png" height="200">` |
+| 300 by 200 pixels | `![desk](desk.png =300x200)` | `![desk\|300x200](desk.png)` | `<img src="desk.png" width="300" height="200">` |
+
+A percent scales the image up or down from its own size (`=200%` doubles it). A width or a
+height alone scales it to match, keeping its shape; both together stretch it to that shape.
+An image asked to be bigger than the page area is scaled down to fit, in the shape asked for.
+The first form is the one Azure DevOps wikis use (the percent is a wikiBits addition), the
+second is Obsidian's (`|300` alone is a width); the size is not shown in the caption. In a
+table the pipe needs no backslash. An `<img>` tag takes `alt` for its caption.
+
+Each image sits in a thin frame; select it
 with `n`/`p` (or click it) and press `Enter` to see it at full size in a pop-up. `+`/`-` zoom in
 and out around the middle (`f` fits the whole image on the screen, `0` is back to full size);
 `Ctrl`+wheel or a double-click zooms at the pointer. Pan with `h`/`j`/`k`/`l`, the arrows, the

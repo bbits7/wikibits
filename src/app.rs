@@ -17,7 +17,7 @@ use ratatui_image::{FontSize, Resize};
 
 use crate::editor::{Action, Editor, Pos, clipboard_copy};
 use crate::markdown::{self, ImageSlot, Item, Rendered};
-use crate::wiki::{self, LinkTarget, SearchHit, TreeNode, Wiki};
+use crate::wiki::{self, ImageSize, LinkTarget, SearchHit, TreeNode, Wiki};
 
 /// What the status bar is asking for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -361,7 +361,7 @@ pub struct App {
     pub hide_tree: bool,
     pub hide_related: bool,
     picker: Option<Picker>,
-    images: HashMap<(PathBuf, u16, u16), Option<Rc<SlicedProtocol>>>,
+    images: HashMap<(PathBuf, ImageSize, u16, u16), Option<Rc<SlicedProtocol>>>,
 
     pub status: String,
     pub show_help: bool,
@@ -741,7 +741,12 @@ impl App {
 
     pub fn image(&self, slot: &ImageSlot) -> Option<Rc<SlicedProtocol>> {
         self.images
-            .get(&(slot.path.clone(), slot.max_width, slot.max_height))
+            .get(&(
+                slot.path.clone(),
+                slot.size,
+                slot.max_width,
+                slot.max_height,
+            ))
             .cloned()
             .flatten()
     }
@@ -3407,7 +3412,7 @@ struct RenderCtx<'a> {
     page: &'a str,
     page_dir: PathBuf,
     picker: Option<&'a Picker>,
-    images: &'a mut HashMap<(PathBuf, u16, u16), Option<Rc<SlicedProtocol>>>,
+    images: &'a mut HashMap<(PathBuf, ImageSize, u16, u16), Option<Rc<SlicedProtocol>>>,
 }
 
 impl markdown::Context for RenderCtx<'_> {
@@ -3430,8 +3435,14 @@ impl markdown::Context for RenderCtx<'_> {
             .find(|p| p.is_file())
     }
 
-    fn image_size(&mut self, path: &Path, max_width: u16, max_height: u16) -> Option<(u16, u16)> {
-        let key = (path.to_path_buf(), max_width, max_height);
+    fn image_size(
+        &mut self,
+        path: &Path,
+        size: ImageSize,
+        max_width: u16,
+        max_height: u16,
+    ) -> Option<(u16, u16)> {
+        let key = (path.to_path_buf(), size, max_width, max_height);
         if !self.images.contains_key(&key) {
             let proto = self.picker.and_then(|picker| {
                 let img = image::ImageReader::open(path)
@@ -3441,6 +3452,25 @@ impl markdown::Context for RenderCtx<'_> {
                     .decode()
                     .ok()?;
                 let bound = Size::new(max_width, max_height);
+                // A size the page asks for is made here, in pixels, shrunk in that shape when it
+                // is bigger than the room there is; `Fit` then has nothing left to scale.
+                let img = match size.of(img.width(), img.height()) {
+                    Some((w, h)) => {
+                        let font = picker.font_size();
+                        let room_w = (max_width as u32 * font.width as u32).max(1) as f64;
+                        let room_h = (max_height as u32 * font.height as u32).max(1) as f64;
+                        let fit = (room_w / w as f64).min(room_h / h as f64).min(1.0);
+                        let w = ((w as f64 * fit).floor() as u32).max(1);
+                        let h = ((h as f64 * fit).floor() as u32).max(1);
+                        let filter = if w > img.width() * 2 {
+                            image::imageops::FilterType::Nearest
+                        } else {
+                            image::imageops::FilterType::Triangle
+                        };
+                        img.resize_exact(w, h, filter)
+                    }
+                    None => img,
+                };
                 SlicedProtocol::new_with_resize(picker, img, bound, Resize::Fit(None))
                     .ok()
                     .map(Rc::new)

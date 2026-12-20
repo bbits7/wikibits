@@ -38,6 +38,13 @@ press `Enter` to see it full size:
 
 ![A calculator app, as an example image](assets/calcbits.png)
 
+An image is shown at its own size. Ask for another after its path: `=50%` of its own size,
+`=300x` pixels wide, `=x200` pixels tall, or `=300x200` to stretch it to that shape:
+
+![The same picture at a quarter of its size](assets/calcbits.png =25%)
+
+`![caption|25%](picture.png)` and `<img src="picture.png" width="25%">` do the same.
+
 A link to an image file opens it the same way, without drawing it on the page:
 [[assets/calcbits.png|the same picture, as a link]].
 

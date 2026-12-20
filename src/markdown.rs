@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::wiki::{
-    LinkTarget, escape_link_pipes, link_anchor, parser_options, source_offset, wiki_dest,
+    ImageSize, LinkTarget, escape_link_pipes, link_anchor, parser_options, source_offset, wiki_dest,
 };
 
 pub struct Rendered {
@@ -78,7 +78,8 @@ pub struct ImageSlot {
     pub x: u16,
     pub width: u16,
     pub height: u16,
-    /// Bounds the image was prepared for (the cache key).
+    /// The size the page asks for, and the bounds the image was prepared for (the cache key).
+    pub size: ImageSize,
     pub max_width: u16,
     pub max_height: u16,
 }
@@ -89,9 +90,16 @@ pub trait Context {
     fn title(&self, id: &str) -> String;
     /// Folder that relative image paths count from (the page's folder).
     fn image_path(&self, raw: &str) -> Option<PathBuf>;
-    /// Prepare the image for drawing within `max_width` x `max_height` cells (scaled down to fit,
-    /// never up) and return its size in cells, or `None` if it cannot be shown.
-    fn image_size(&mut self, path: &Path, max_width: u16, max_height: u16) -> Option<(u16, u16)>;
+    /// Prepare the image for drawing at `size` (its own size when nothing is asked for) within
+    /// `max_width` x `max_height` cells, scaled down to fit when it is bigger, and return its
+    /// size in cells, or `None` if it cannot be shown.
+    fn image_size(
+        &mut self,
+        path: &Path,
+        size: ImageSize,
+        max_width: u16,
+        max_height: u16,
+    ) -> Option<(u16, u16)>;
 }
 
 /// Render `markdown` for a page area `width` columns wide and `height` rows tall (the height
@@ -319,6 +327,62 @@ fn is_br(html: &str) -> bool {
     tag.is_some_and(|rest| rest.trim_end().trim_end_matches('/').trim().is_empty())
 }
 
+/// An `<img>` tag on its own: its `src`, its `alt` and the size its `width` and `height` ask
+/// for. A number is pixels (`width="300"`, `300px`); a percent is of the image's own size.
+fn img_tag(html: &str) -> Option<(String, String, ImageSize)> {
+    let tag = html.trim();
+    let body = tag.strip_prefix('<')?.strip_suffix('>')?;
+    let body = body.strip_suffix('/').unwrap_or(body);
+    if body.contains(['<', '>']) || !body.get(..3)?.eq_ignore_ascii_case("img") {
+        return None;
+    }
+    let mut rest = &body[3..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (mut src, mut alt, mut width, mut height) = (None, String::new(), None, None);
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let name = rest[..end].to_ascii_lowercase();
+        rest = rest[end..].trim_start();
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=') {
+            let after = after.trim_start();
+            let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''));
+            (value, rest) = match quote {
+                Some(q) => {
+                    let close = after[1..].find(q)?;
+                    (&after[1..1 + close], &after[close + 2..])
+                }
+                None => after.split_at(after.find(char::is_whitespace).unwrap_or(after.len())),
+            };
+        }
+        match name.as_str() {
+            "src" => src = Some(value.trim().to_string()),
+            "alt" => alt = value.trim().to_string(),
+            "width" => width = ImageSize::parse(value),
+            "height" => height = ImageSize::parse(&format!("x{}", value.trim())),
+            _ => {}
+        }
+    }
+    // `height="50%"` reads as `x50%`, which is no size: a percent goes in `width`.
+    let size = match (width, height) {
+        (Some(w), _) if w.scale.is_some() => w,
+        (w, h) => ImageSize {
+            scale: None,
+            width: w.and_then(|w| w.width),
+            height: h.and_then(|h| h.height),
+        },
+    };
+    Some((src.filter(|s| !s.is_empty())?, alt, size))
+}
+
 /// Whether an inline HTML tag opens (`Some(true)`) or closes (`Some(false)`) a highlight:
 /// `<mark>`, `</mark>`, any case, attributes ignored.
 fn mark_tag(html: &str) -> Option<bool> {
@@ -371,8 +435,8 @@ struct Renderer<'a> {
     in_code_block: bool,
     /// A nested list just ended: separate the next item of the outer list with a blank line.
     blank_after_nested: bool,
-    /// Collects an image's alt text while inside the image tag.
-    image_alt: Option<(String, String)>,
+    /// The image tag being read: its path, its alt text so far, and the size after the path.
+    image_alt: Option<(String, String, ImageSize)>,
     /// Ignore text events (used for wiki links that show the page title instead).
     skip_text: bool,
     /// The page's leading `# Title` is being read for the outline but not drawn: the
@@ -712,27 +776,41 @@ impl Renderer<'_> {
     }
 
     fn end_image(&mut self) {
-        let Some((dest, alt)) = self.image_alt.take() else {
+        let Some((dest, alt, size)) = self.image_alt.take() else {
             return;
         };
+        // `![alt|300x200](pic.png)`: a size closing the alt text is not part of the caption.
+        let sized = alt
+            .rsplit_once('|')
+            .and_then(|(alt, size)| Some((alt.trim_end().to_string(), ImageSize::parse(size)?)));
+        let (alt, size) = match sized {
+            Some((alt, alt_size)) if size == ImageSize::default() => (alt, alt_size),
+            Some((alt, _)) => (alt, size),
+            None => (alt, size),
+        };
+        self.image(&dest, &alt, size);
+    }
+
+    /// An image on the page: `dest` as written, shown at `size`.
+    fn image(&mut self, dest: &str, alt: &str, size: ImageSize) {
         let placeholder = if alt.is_empty() {
             format!("[image: {dest}]")
         } else {
             format!("[image: {alt}]")
         };
-        let Some(path) = self.ctx.image_path(&dest) else {
+        let Some(path) = self.ctx.image_path(dest) else {
             self.write(&placeholder);
             return;
         };
         let x = self.prefix_width();
         if self.table.is_some() {
-            self.table_image(path, &placeholder, x);
+            self.table_image(path, size, &placeholder, x);
             return;
         }
         // Leave room for the one-cell frame around the image.
         let max_width = self.width.saturating_sub(x + 2).max(1) as u16;
         let max_height = self.height.saturating_sub(2).max(1);
-        match self.ctx.image_size(&path, max_width, max_height) {
+        match self.ctx.image_size(&path, size, max_width, max_height) {
             Some((width, height)) => {
                 self.finish_line();
                 self.images.push(ImageSlot {
@@ -741,6 +819,7 @@ impl Renderer<'_> {
                     x: x as u16 + 1,
                     width,
                     height,
+                    size,
                     max_width,
                     max_height,
                 });
@@ -753,7 +832,7 @@ impl Renderer<'_> {
                 self.frame_line(&format!("╰{}╯", "─".repeat(w)));
                 if !alt.is_empty() {
                     let style = self.style().patch(DIM.add_modifier(Modifier::ITALIC));
-                    self.emit(&alt, style, None);
+                    self.emit(alt, style, None);
                     self.newline();
                 }
             }
@@ -929,10 +1008,10 @@ impl Renderer<'_> {
     /// picture on the left and its details on the right. The image is bounded to half the page
     /// so there is always room for the text. Its slot is registered now, with the position filled
     /// in when the table is drawn, so `n`/`p` reach it in document order.
-    fn table_image(&mut self, path: PathBuf, placeholder: &str, x: usize) {
+    fn table_image(&mut self, path: PathBuf, size: ImageSize, placeholder: &str, x: usize) {
         let max_width = (self.width.saturating_sub(x) / 2).saturating_sub(2).max(1) as u16;
         let max_height = self.height.saturating_sub(2).max(1);
-        let Some((width, height)) = self.ctx.image_size(&path, max_width, max_height) else {
+        let Some((width, height)) = self.ctx.image_size(&path, size, max_width, max_height) else {
             self.write(placeholder);
             return;
         };
@@ -949,6 +1028,7 @@ impl Renderer<'_> {
                     x: 0,
                     width,
                     height,
+                    size,
                     max_width,
                     max_height,
                 });
@@ -1555,7 +1635,7 @@ impl Renderer<'_> {
             if let Some((_, _, heading)) = &mut self.heading {
                 heading.push_str(&text);
             }
-        } else if let Some((_, alt)) = &mut self.image_alt {
+        } else if let Some((_, alt, _)) = &mut self.image_alt {
             alt.push_str(text);
         } else if let Some(diagram) = &mut self.diagram {
             diagram.push_str(text);
@@ -1654,6 +1734,11 @@ impl Renderer<'_> {
                     self.marks += 1;
                 } else {
                     self.marks = self.marks.saturating_sub(1);
+                }
+            }
+            Event::Html(html) | Event::InlineHtml(html) if img_tag(&html).is_some() => {
+                if let Some((src, alt, size)) = img_tag(&html) {
+                    self.image(&src, &alt, size);
                 }
             }
             Event::Html(html) | Event::InlineHtml(html) => {
@@ -1770,8 +1855,15 @@ impl Renderer<'_> {
                 dest_url,
                 ..
             } => self.start_link(link_type, &dest_url),
-            Tag::Image { dest_url, .. } => {
-                self.image_alt = Some((dest_url.to_string(), String::new()));
+            Tag::Image {
+                dest_url, title, ..
+            } => {
+                // `![alt](pic.png =300x200)` reaches here with its size as the title.
+                let size = title
+                    .strip_prefix('=')
+                    .and_then(ImageSize::parse)
+                    .unwrap_or_default();
+                self.image_alt = Some((dest_url.to_string(), String::new(), size));
             }
             Tag::Table(aligns) => {
                 self.start_block();
@@ -1897,7 +1989,7 @@ mod tests {
         fn image_path(&self, raw: &str) -> Option<PathBuf> {
             Some(PathBuf::from(raw))
         }
-        fn image_size(&mut self, _: &Path, w: u16, h: u16) -> Option<(u16, u16)> {
+        fn image_size(&mut self, _: &Path, _: ImageSize, w: u16, h: u16) -> Option<(u16, u16)> {
             Some((10.min(w), 3.min(h)))
         }
     }
@@ -2310,9 +2402,100 @@ mod tests {
         fn image_path(&self, raw: &str) -> Option<PathBuf> {
             Ctx.image_path(raw)
         }
-        fn image_size(&mut self, _: &Path, w: u16, h: u16) -> Option<(u16, u16)> {
+        fn image_size(&mut self, _: &Path, _: ImageSize, w: u16, h: u16) -> Option<(u16, u16)> {
             Some((w, h))
         }
+    }
+
+    /// Notes the size each image asks for; every image is 10 by 3 cells.
+    #[derive(Default)]
+    struct Sizes(Vec<(String, ImageSize)>);
+    impl Context for Sizes {
+        fn resolve(&self, raw: &str) -> LinkTarget {
+            Ctx.resolve(raw)
+        }
+        fn title(&self, id: &str) -> String {
+            Ctx.title(id)
+        }
+        fn image_path(&self, raw: &str) -> Option<PathBuf> {
+            Ctx.image_path(raw)
+        }
+        fn image_size(&mut self, p: &Path, s: ImageSize, w: u16, h: u16) -> Option<(u16, u16)> {
+            self.0.push((p.display().to_string(), s));
+            Some((10.min(w), 3.min(h)))
+        }
+    }
+
+    fn size(scale: Option<u32>, width: Option<u32>, height: Option<u32>) -> ImageSize {
+        ImageSize {
+            scale,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn an_image_size_can_be_written_three_ways() {
+        let mut ctx = Sizes::default();
+        let r = render(
+            "![one](a.png =300x200)\n\n![two|x120](b.png)\n\n<img src=\"c.png\" alt=\"three\" width=\"40\">\n\n\
+             text ![four](d.png =50%) and <img src='e.png' width=\"150%\"/> then ![five|80](f.png)\n\n\
+             ![six | not a size](g.png)\n\n![seven](h.png)",
+            80,
+            40,
+            &mut ctx,
+        );
+        assert_eq!(
+            ctx.0,
+            vec![
+                ("a.png".to_string(), size(None, Some(300), Some(200))),
+                ("b.png".to_string(), size(None, None, Some(120))),
+                ("c.png".to_string(), size(None, Some(40), None)),
+                ("d.png".to_string(), size(Some(500), None, None)),
+                ("e.png".to_string(), size(Some(1500), None, None)),
+                ("f.png".to_string(), size(None, Some(80), None)),
+                ("g.png".to_string(), ImageSize::default()),
+                ("h.png".to_string(), ImageSize::default()),
+            ]
+        );
+        assert_eq!(r.images[0].size, size(None, Some(300), Some(200)));
+        let lines = text(&r);
+        // The size is not part of the caption; a pipe that is not a size stays.
+        for caption in ["one", "two", "three", "six | not a size", "seven"] {
+            assert!(lines.iter().any(|l| l == caption), "{caption}: {lines:?}");
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("300") || l.contains("x120"))
+        );
+    }
+
+    #[test]
+    fn a_sized_image_in_a_table_keeps_its_cell() {
+        let mut ctx = Sizes::default();
+        let r = render(
+            "| pic | what |\n|---|---|\n| ![a|60x40](a.png) | left |\n| ![b](b.png =25%) | right |",
+            80,
+            40,
+            &mut ctx,
+        );
+        assert_eq!(
+            ctx.0,
+            vec![
+                ("a.png".to_string(), size(None, Some(60), Some(40))),
+                ("b.png".to_string(), size(Some(250), None, None)),
+            ]
+        );
+        let lines = text(&r);
+        assert!(lines.iter().any(|l| l.contains("left")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("right")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_size_in_code_is_left_as_written() {
+        let r = render("`![a](a.png =300x)`", 80, 40, &mut Ctx);
+        assert_eq!(text(&r), vec!["![a](a.png =300x)"]);
     }
 
     #[test]
