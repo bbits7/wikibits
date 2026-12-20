@@ -798,10 +798,37 @@ impl Wiki {
                 if !all_found {
                     return None;
                 }
+                // The first line with the word that is on show; if every one is hidden (in a
+                // `<details>` block, between `||`), only where: a result gives nothing away.
                 let first = &words[0];
-                let snippet = page.text.lines().find_map(|line| {
-                    contains(&lower_chars(line), first).map(|at| snippet(line, at, first.len()))
+                let hidden = hidden_parts(&page.text);
+                let mut under = None;
+                let mut start = 0;
+                let snippet = page.text.split_inclusive('\n').find_map(|line| {
+                    let from = start;
+                    start += line.len();
+                    let line = line.trim_end_matches(['\n', '\r']);
+                    let at = contains(&lower_chars(line), first)?;
+                    let byte = from + line.char_indices().nth(at).map_or(0, |(i, _)| i);
+                    if let Some((_, label)) = hidden.iter().find(|(part, _)| part.contains(&byte)) {
+                        under.get_or_insert_with(|| match label.as_str() {
+                            "" => "▒▒ in hidden text".to_string(),
+                            label => format!("▒▒ hidden under: {label}"),
+                        });
+                        return None;
+                    }
+                    // Anything else hidden on the line is blocked out.
+                    let shown: String = line
+                        .char_indices()
+                        .map(|(i, c)| {
+                            let masked = !c.is_whitespace()
+                                && hidden.iter().any(|(part, _)| part.contains(&(from + i)));
+                            if masked { '▒' } else { c }
+                        })
+                        .collect();
+                    Some(snippet(&shown, at, first.len()))
                 });
+                let snippet = snippet.or(under);
                 (in_title || snippet.is_some()).then(|| SearchHit {
                     id: page.id.clone(),
                     title: page.title.clone(),
@@ -1205,6 +1232,128 @@ pub fn contains(haystack: &[char], needle: &[char]) -> Option<usize> {
     (0..=haystack.len() - needle.len()).find(|&i| haystack[i..i + needle.len()] == *needle)
 }
 
+/// The parts of a page's source that are hidden until asked for, as byte ranges: what a
+/// `<details>` block holds after its summary (with that summary, or "Details"), unless it
+/// starts `open`, and the text between a pair of `||` on one line (with no label). Not in
+/// fenced code.
+pub fn hidden_parts(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    use crate::markdown::{NO_SUMMARY, Piece, details_pieces};
+    struct Block {
+        hides: bool,
+        label: String,
+        /// Where what it hides starts, once its summary is over.
+        content: Option<usize>,
+        summary_done: bool,
+    }
+    let mut parts = Vec::new();
+    let mut open: Vec<Block> = Vec::new();
+    let mut in_summary = false;
+    let mut in_fence = false;
+    let close = |parts: &mut Vec<_>, open: &mut Vec<Block>, at: usize| {
+        let Some(block) = open.pop() else { return };
+        if block.hides && !open.iter().any(|outer| outer.hides) {
+            let label = strip_tags(&block.label);
+            let label = if label.is_empty() {
+                NO_SUMMARY.to_string()
+            } else {
+                label
+            };
+            parts.push((block.content.unwrap_or(at)..at, label));
+        }
+    };
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let from = start;
+        start += line.len();
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        for (place, piece) in details_pieces(line) {
+            let at = from + place;
+            match piece {
+                Piece::Open(shown) => open.push(Block {
+                    hides: !shown,
+                    label: String::new(),
+                    content: None,
+                    summary_done: false,
+                }),
+                Piece::Summary => {
+                    in_summary = open
+                        .last()
+                        .is_some_and(|b| !b.summary_done && b.content.is_none());
+                }
+                Piece::SummaryEnd => {
+                    if std::mem::take(&mut in_summary)
+                        && let Some(block) = open.last_mut()
+                    {
+                        block.summary_done = true;
+                    }
+                }
+                Piece::Close => {
+                    in_summary = false;
+                    close(&mut parts, &mut open, at);
+                }
+                Piece::Text(text) => match open.last_mut() {
+                    Some(block) if in_summary => block.label.push_str(text),
+                    Some(block) if block.content.is_none() && !text.trim().is_empty() => {
+                        block.content = Some(at);
+                    }
+                    _ => {}
+                },
+            }
+        }
+        // `||hidden||`: text right after the first pair and right before the second. In a
+        // table cell the pipes are escaped (`\|\|hidden\|\|`).
+        let pair = |at: usize| {
+            ["||", "\\|\\|"]
+                .into_iter()
+                .filter_map(|mark| Some((at + line[at..].find(mark)?, mark.len())))
+                .min()
+        };
+        let mut rest = 0;
+        while let Some((found, len)) = pair(rest) {
+            let first = found + len;
+            rest = first;
+            if !line[first..].starts_with(|c: char| !c.is_whitespace()) {
+                continue;
+            }
+            let mut search = first;
+            while let Some((second, len)) = pair(search) {
+                search = second + len;
+                if line[..second].ends_with(|c: char| !c.is_whitespace()) && second > first {
+                    parts.push((from + first..from + second, String::new()));
+                    rest = search;
+                    break;
+                }
+            }
+        }
+    }
+    while !open.is_empty() {
+        close(&mut parts, &mut open, text.len());
+    }
+    parts
+}
+
+/// `text` without its HTML tags, on one line.
+fn strip_tags(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// `line` cut down to about 70 characters around the match at character `at`.
 fn snippet(line: &str, at: usize, len: usize) -> String {
     let chars: Vec<char> = line.chars().collect();
@@ -1301,7 +1450,9 @@ fn extract_links(text: &str) -> Vec<String> {
 /// link still parses. On the same rows a cell closed by a doubled pipe (`| wide ||`, as in
 /// MultiMarkdown) spans the next column too: each extra pipe is given a `<<` cell, the
 /// marker `end_table` merges into the cell on its left (not inside `code`, nor when escaped).
-/// The pipe of an image's size (`![alt|300x200](pic.png)`) is escaped on those rows too.
+/// Only in a table, though: on a line of text that starts or ends with `||`, the pair hides
+/// the text between (`||the butler||`). The pipe of an image's size
+/// (`![alt|300x200](pic.png)`) is escaped on those rows too.
 ///
 /// On any line, an image's size written after its path (`![alt](pic.png =300x200)`, as in an
 /// Azure DevOps wiki) is put in quotes, which makes it the image's title: the parser would
@@ -1312,16 +1463,18 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(text.len());
     let mut added = Vec::new();
     let mut in_fence = false;
-    for line in text.split_inclusive('\n') {
+    let in_table = table_lines(text);
+    for (number, line) in text.split_inclusive('\n').enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
         }
         let table_row = trimmed.starts_with('|') || trimmed.ends_with('|');
+        let spans = table_row && in_table[number];
         let pipes = table_row
             && (line.contains("[[")
                 || line.contains("{#")
-                || line.contains("||")
+                || (spans && line.contains("||"))
                 || line.contains("!["));
         let sized = line.contains("](") && line.contains(" =");
         if in_fence || !(pipes || sized) {
@@ -1392,8 +1545,7 @@ pub fn escape_link_pipes(text: &str) -> (String, Vec<usize>) {
                 rest = &rest[c.len_utf8()..];
                 if c == '`' {
                     in_code = !in_code;
-                } else if table_row && c == '|' && !escaped && !in_code && rest.starts_with('|')
-                {
+                } else if spans && c == '|' && !escaped && !in_code && rest.starts_with('|') {
                     for b in " << ".chars() {
                         added.push(out.len());
                         out.push(b);
@@ -1505,6 +1657,32 @@ pub fn heading_slug(text: &str) -> String {
         }
     }
     out
+}
+
+/// For each line of `text`, whether it is part of a table: the line above a rule row
+/// (`|---|---|`), the rule, and the lines after it up to a blank one.
+fn table_lines(text: &str) -> Vec<bool> {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_rule = |line: &str| {
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+        line.contains('-')
+            && line.contains('|')
+            && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    };
+    let mut in_table = vec![false; lines.len() + 1];
+    for rule in 1..lines.len() {
+        if in_table[rule] || !is_rule(lines[rule]) || !lines[rule - 1].contains('|') {
+            continue;
+        }
+        in_table[rule - 1] = true;
+        for (line, flag) in lines.iter().zip(&mut in_table).skip(rule) {
+            if line.trim().is_empty() {
+                break;
+            }
+            *flag = true;
+        }
+    }
+    in_table
 }
 
 /// A byte offset into the text `escape_link_pipes` returned, as an offset into its source.
@@ -1639,12 +1817,14 @@ mod tests {
 
     #[test]
     fn a_doubled_pipe_becomes_a_cell_that_merges_left() {
-        let (text, added) = escape_link_pipes("| a || b |\n| c |||\n| `x || y` | \\|| z |\nno || row");
+        let (text, added) = escape_link_pipes(
+            "| a || b |\n|---|---|\n| c |||\n| `x || y` | \\|| z |\nno || row\n\n||not a row||",
+        );
         assert_eq!(
             text,
-            "| a | << | b |\n| c | << | << |\n| `x || y` | \\|| z |\nno || row"
+            "| a | << | b |\n|---|---|\n| c | << | << |\n| `x || y` | \\|| z |\nno || row\n\n||not a row||"
         );
-        assert_eq!(added, vec![5, 6, 7, 8, 20, 21, 22, 23, 25, 26, 27, 28]);
+        assert_eq!(added, vec![5, 6, 7, 8, 30, 31, 32, 33, 35, 36, 37, 38]);
         assert_eq!(source_offset(&added, 10), 6);
     }
 
@@ -1864,6 +2044,20 @@ mod tests {
                 ),
             ]
         );
+        // A word that is only in a hidden part finds the page and shows where, not what.
+        fs::write(
+            dir.join("film.md"),
+            "# Film\n\nA whodunnit, ||the gardener|| aside.\n\n| who |\n|---|\n| \\|\\|the cook\\|\\| |\n\n<details>\n<summary>The <b>ending</b></summary>\n\nThe butler did it.\n\n</details>\n\n<details open>\n<summary>Cast</summary>\nA butler, played well.\n</details>\n",
+        )
+        .unwrap();
+        let wiki = Wiki::load(&dir).unwrap();
+        let snippet = |query: &str| wiki.search(query)[0].snippet.clone();
+        assert_eq!(snippet("did it"), "▒▒ hidden under: The ending");
+        assert_eq!(snippet("gardener"), "▒▒ in hidden text");
+        assert_eq!(snippet("cook"), "▒▒ in hidden text");
+        assert_eq!(snippet("whodunnit"), "A whodunnit, ||▒▒▒ ▒▒▒▒▒▒▒▒|| aside.");
+        // On show somewhere as well: that line is the one quoted.
+        assert_eq!(snippet("butler"), "A butler, played well.");
         assert!(wiki.search("   ").is_empty());
         assert_eq!(
             wiki.search("cinnamon apples").len(),

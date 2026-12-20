@@ -48,6 +48,23 @@ An image is shown at its own size. Ask for another after its path: `=50%` of its
 A link to an image file opens it the same way, without drawing it on the page:
 [[assets/calcbits.png|the same picture, as a link]].
 
+## Hidden content
+
+A page can hide part of itself until it is asked for. Click the line below, or select it with
+`n`/`p` and press `Enter`:
+
+<details>
+<summary>What the calculator looks like</summary>
+
+![A calculator app](assets/calcbits.png =25%)
+
+Anything can go in here: text, lists, tables, pictures.
+
+</details>
+
+Words in a line hide between doubled pipes: the answer is ||forty-two||. `z` shows everything
+hidden on the page, and hides it again.
+
 ## Editing
 
 `e` opens the page's Markdown in a plain editor: type, `Shift`+arrows to select, `Ctrl-C/X/V`,
@@ -61,8 +78,9 @@ A link to an image file opens it the same way, without drawing it on the page:
 | `Tab` | move between the three columns |
 | `[` / `]` | put away or bring back the left / right column, for a wide table or diagram |
 | `j` / `k` | move or scroll |
-| `n` / `p` | select the next / previous link, image or task |
-| `Enter` | open the selected page, link or image; tick a task |
+| `n` / `p` | select the next / previous link, image, task or hidden part |
+| `Enter` | open the selected page, link or image; tick a task; show a hidden part |
+| `z` | show everything the page hides / hide it again |
 | `b` / `f` | back / forward |
 | `/` | find in this page |
 | `s` | search the whole wiki |

@@ -23,6 +23,8 @@ pub struct Rendered {
     /// Headings in document order, for the table of contents.
     pub headings: Vec<Heading>,
     pub tasks: Vec<TaskSlot>,
+    /// What the page keeps out of sight until asked: `<details>` blocks and `||text||`.
+    pub spoilers: Vec<Spoiler>,
     /// Hidden anchors (`{#name}`), each with the line it marks.
     pub anchors: Vec<(String, usize)>,
     /// For each line, where in the Markdown it comes from (a byte offset, never falling from
@@ -48,6 +50,19 @@ pub enum Item {
     Image(usize),
     /// Index into [`Rendered::tasks`].
     Task(usize),
+    /// Index into [`Rendered::spoilers`].
+    Spoiler(usize),
+}
+
+/// A part of the page that is out of sight until asked for: a `<details>` block, whose
+/// `<summary>` stays on show, or `||text||` within a line.
+pub struct Spoiler {
+    /// Where it starts in the Markdown: what the app remembers a shown one by.
+    pub id: usize,
+    pub shown: bool,
+    /// `(line index, span index)` of every span a click on which shows or hides it: the
+    /// summary of a block, the text (or what stands in for it) of an inline one.
+    pub spans: Vec<(usize, usize)>,
 }
 
 /// A task-list checkbox: where its marker is drawn and where it lives in the source.
@@ -100,6 +115,11 @@ pub trait Context {
         max_width: u16,
         max_height: u16,
     ) -> Option<(u16, u16)>;
+    /// Whether the hidden part starting at `id` in the Markdown is on show. `open` is how the
+    /// page asks for it to start (`<details open>`).
+    fn spoiler_shown(&self, _id: usize, open: bool) -> bool {
+        open
+    }
 }
 
 /// Render `markdown` for a page area `width` columns wide and `height` rows tall (the height
@@ -119,6 +139,12 @@ pub fn render(markdown: &str, width: u16, height: u16, ctx: &mut dyn Context) ->
         first_prefix: None,
         styles: vec![Style::default()],
         marks: 0,
+        spoiler: None,
+        spoilers: Vec::new(),
+        details: Vec::new(),
+        html_depth: 0,
+        no_gap: false,
+        nested: false,
         links: Vec::new(),
         cur_link: None,
         images: Vec::new(),
@@ -146,10 +172,27 @@ pub fn render(markdown: &str, width: u16, height: u16, ctx: &mut dyn Context) ->
     r.start_line();
     // `[[page|label]]` keeps its pipe out of the table parser; source ranges (task boxes)
     // are mapped back to the Markdown as written.
-    let (markdown, added) = escape_link_pipes(markdown);
-    for (event, range) in Parser::new_ext(&markdown, parser_options()).into_offset_iter() {
-        let range = source_offset(&added, range.start)..source_offset(&added, range.end);
-        r.event(event, range);
+    // A blank line after each `<details>` / `<summary>` line makes what follows Markdown
+    // rather than more of the HTML block.
+    let (markdown, spaced) = space_details(markdown);
+    let (markdown, added) = escape_link_pipes(&markdown);
+    let at = |offset: usize| source_offset(&spaced, source_offset(&added, offset));
+    let events = inline_events(&markdown)
+        .into_iter()
+        .map(|(event, range)| (event, at(range.start)..at(range.end)))
+        .collect();
+    let steps = details_steps(events);
+    let mut next = 0;
+    while let Some(step) = steps.get(next) {
+        next += 1;
+        match step {
+            Step::Event(event, range) => r.event(event.clone(), range.clone()),
+            Step::Markdown(text, at) => r.nested(text, *at),
+            Step::Open { id, open, close } => r.details_open(*id, *open, *close),
+            // A hidden block is skipped, up to where it closes.
+            Step::SummaryEnd => next = r.summary_end().unwrap_or(next),
+            Step::Close => r.details_close(),
+        }
     }
     if let Some(held) = r.held.take() {
         r.text(&held);
@@ -166,6 +209,7 @@ pub fn render(markdown: &str, width: u16, height: u16, ctx: &mut dyn Context) ->
         items: r.items,
         headings: r.headings,
         tasks: r.tasks,
+        spoilers: r.spoilers,
         anchors: r.anchors,
         sources: r.sources,
     }
@@ -214,6 +258,7 @@ pub fn render_raw(text: &str, width: u16) -> Rendered {
         items: Vec::new(),
         headings,
         tasks: Vec::new(),
+        spoilers: Vec::new(),
         anchors: Vec::new(),
         sources,
     }
@@ -258,6 +303,8 @@ struct Chunk {
     text: String,
     style: Style,
     link: Option<usize>,
+    /// The inline spoiler it is part of (an index into the renderer's spoilers).
+    spoiler: Option<usize>,
 }
 
 /// One table cell: inline text, and possibly an image (an index into the renderer's images)
@@ -396,6 +443,409 @@ fn mark_tag(html: &str) -> Option<bool> {
     (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace())).then_some(open)
 }
 
+/// Whether an inline tag opens (`Some(true)`) or closes (`Some(false)`) hidden text: what
+/// `inline_events` turns a pair of `||` into.
+fn spoiler_tag(html: &str) -> Option<bool> {
+    match html {
+        SPOILER_OPEN => Some(true),
+        SPOILER_CLOSE => Some(false),
+        _ => None,
+    }
+}
+
+const SPOILER_OPEN: &str = "<spoiler>";
+const SPOILER_CLOSE: &str = "</spoiler>";
+
+/// `text` with every character that is not a space replaced by a block as wide.
+fn mask(text: &str) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = String::with_capacity(text.len() * 3);
+    for c in text.chars() {
+        if c.is_whitespace() {
+            out.push(c);
+        } else {
+            (0..c.width().unwrap_or(0)).for_each(|_| out.push('▒'));
+        }
+    }
+    out
+}
+
+/// Whether a source line opens or closes a `<details>` block or its `<summary>`, so that
+/// what follows it should be read as Markdown. A `<summary>` whose text runs on to the next
+/// line is left alone until it closes.
+fn is_details_line(line: &str) -> bool {
+    let line = line.trim_start().to_ascii_lowercase();
+    let tag = |name: &str| {
+        line.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(|c: char| c == '>' || c.is_whitespace()))
+    };
+    tag("<details")
+        || tag("</details")
+        || tag("</summary")
+        || (tag("<summary") && line.contains("</summary"))
+}
+
+/// `text` with a blank line after every `<details>` / `<summary>` line that has none
+/// (outside fenced code): without one, the lines that follow are part of the HTML block and
+/// their Markdown is not read. Returns the text and the byte offsets (in that text) of the
+/// bytes added, for `source_offset` to map offsets back.
+fn space_details(text: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(text.len());
+    let mut added = Vec::new();
+    let mut in_fence = false;
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        out.push_str(line);
+        if !in_fence
+            && line.ends_with('\n')
+            && is_details_line(line)
+            && lines.peek().is_some_and(|next| !next.trim().is_empty())
+        {
+            added.push(out.len());
+            out.push('\n');
+        }
+    }
+    (out, added)
+}
+
+type Events<'a> = Vec<(Event<'a>, std::ops::Range<usize>)>;
+
+/// Whether a tag is part of a line of text rather than a block of its own.
+fn is_inline(tag: &Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }
+    )
+}
+
+fn is_inline_end(tag: &TagEnd) -> bool {
+    matches!(
+        tag,
+        TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image
+    )
+}
+
+/// The Markdown's events, with each pair of `||` around hidden text turned into a
+/// `<spoiler>` / `</spoiler>` pair of inline tags.
+///
+/// The first `||` has text right after it and the second has text right before it, both in
+/// the same paragraph (or heading, list item, table cell), so `a || b` is left as written.
+/// Not in code. In a table row, where `||` spans cells, they are written `\|\|`.
+fn inline_events(markdown: &str) -> Events<'_> {
+    // Text the parser split (an escaped pipe makes its own event) is put back together.
+    let mut events: Events = Vec::new();
+    for (event, range) in Parser::new_ext(markdown, parser_options()).into_offset_iter() {
+        if let (Event::Text(text), Some((Event::Text(last), last_range))) =
+            (&event, events.last_mut())
+        {
+            *last = format!("{last}{text}").into();
+            last_range.end = range.end;
+        } else {
+            events.push((event, range));
+        }
+    }
+    // Every `||`: its event, where in the text, and whether it can open and close.
+    let mut marks: Vec<(usize, usize, bool, bool)> = Vec::new();
+    // The marks that pair up, as `(event, place, opens)`.
+    let mut paired: Vec<(usize, usize, bool)> = Vec::new();
+    let mut pair_up = |marks: &mut Vec<(usize, usize, bool, bool)>| {
+        let mut open = None;
+        for (n, &(event, place, opens, closes)) in marks.iter().enumerate() {
+            match open {
+                None if opens && marks[n + 1..].iter().any(|m| m.3) => open = Some((event, place)),
+                Some((e, p)) if closes => {
+                    paired.push((e, p, true));
+                    paired.push((event, place, false));
+                    open = None;
+                }
+                _ => {}
+            }
+        }
+        marks.clear();
+    };
+    let mut literal = 0;
+    for (n, (event, _)) in events.iter().enumerate() {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => literal += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => literal -= 1,
+            _ => {}
+        }
+        match event {
+            Event::Start(tag) if !is_inline(tag) => pair_up(&mut marks),
+            Event::End(tag) if !is_inline_end(tag) => pair_up(&mut marks),
+            Event::Text(text) if literal == 0 => {
+                let mut from = 0;
+                while let Some(found) = text[from..].find("||") {
+                    let place = from + found;
+                    from = place + 2;
+                    let opens = match text[from..].chars().next() {
+                        Some(c) => !c.is_whitespace(),
+                        None => {
+                            matches!(
+                                events.get(n + 1),
+                                Some((Event::Start(tag), _)) if is_inline(tag)
+                            ) || matches!(
+                                events.get(n + 1),
+                                Some((Event::Code(_) | Event::InlineHtml(_), _))
+                            )
+                        }
+                    };
+                    let closes = match text[..place].chars().next_back() {
+                        Some(c) => !c.is_whitespace(),
+                        None => n.checked_sub(1).is_some_and(|before| {
+                            matches!(
+                                &events[before],
+                                (Event::End(tag), _) if is_inline_end(tag)
+                            ) || matches!(
+                                &events[before],
+                                (Event::Code(_) | Event::InlineHtml(_), _)
+                            )
+                        }),
+                    };
+                    marks.push((n, place, opens, closes));
+                }
+            }
+            _ => {}
+        }
+    }
+    pair_up(&mut marks);
+    if paired.is_empty() {
+        return events;
+    }
+    let mut out: Events = Vec::with_capacity(events.len() + paired.len() * 2);
+    let mut paired = paired.into_iter().peekable();
+    for (n, (event, range)) in events.into_iter().enumerate() {
+        let Event::Text(text) = &event else {
+            out.push((event, range));
+            continue;
+        };
+        let mut from = 0;
+        while let Some((_, place, opens)) = paired.next_if(|p| p.0 == n) {
+            if place > from {
+                let piece = text[from..place].to_string();
+                out.push((Event::Text(piece.into()), range.start + from..range.end));
+            }
+            let tag = if opens { SPOILER_OPEN } else { SPOILER_CLOSE };
+            out.push((
+                Event::InlineHtml(tag.into()),
+                range.start + place..range.end,
+            ));
+            from = place + 2;
+        }
+        if from < text.len() {
+            let piece = text[from..].to_string();
+            out.push((Event::Text(piece.into()), range.start + from..range.end));
+        }
+    }
+    out
+}
+
+/// What the renderer is handed in turn: the Markdown's events, with the `<details>` blocks
+/// found in its HTML made into steps of their own.
+enum Step<'a> {
+    Event(Event<'a>, std::ops::Range<usize>),
+    /// Markdown found inside a `<details>` block's own HTML (a `<summary>`'s text, or text
+    /// on a line with a tag), and where it is in the source.
+    Markdown(String, usize),
+    /// A `<details>` block opens. Its summary follows, up to `SummaryEnd`; `close` is the
+    /// index of its `Close` step.
+    Open {
+        id: usize,
+        open: bool,
+        close: usize,
+    },
+    SummaryEnd,
+    Close,
+}
+
+pub(crate) enum Piece<'a> {
+    /// `<details>`, and whether it has the `open` attribute.
+    Open(bool),
+    Close,
+    Summary,
+    SummaryEnd,
+    Text(&'a str),
+}
+
+/// A piece of HTML cut at its `<details>` and `<summary>` tags, each piece with where it
+/// starts.
+pub(crate) fn details_pieces(html: &str) -> Vec<(usize, Piece<'_>)> {
+    // Lower case of the same length, so places in it are places in `html`.
+    let lower = html.to_ascii_lowercase();
+    let mut pieces = Vec::new();
+    let (mut text_from, mut at) = (0, 0);
+    while let Some(found) = lower[at..].find('<') {
+        let start = at + found;
+        let closing = lower[start + 1..].starts_with('/');
+        let name_at = start + 1 + closing as usize;
+        let name = ["details", "summary"].into_iter().find(|name| {
+            lower[name_at..].strip_prefix(name).is_some_and(|rest| {
+                rest.starts_with(|c: char| c == '>' || c == '/' || c.is_whitespace())
+            })
+        });
+        let (Some(name), Some(end)) = (name, lower[start..].find('>')) else {
+            at = start + 1;
+            continue;
+        };
+        let end = start + end + 1;
+        if start > text_from {
+            pieces.push((text_from, Piece::Text(&html[text_from..start])));
+        }
+        let attributes = &lower[name_at + name.len()..end - 1];
+        let piece = match (name, closing) {
+            ("details", false) => Piece::Open(
+                attributes
+                    .split_whitespace()
+                    .any(|a| a == "open" || a.starts_with("open=")),
+            ),
+            ("details", true) => Piece::Close,
+            (_, false) => Piece::Summary,
+            (_, true) => Piece::SummaryEnd,
+        };
+        pieces.push((start, piece));
+        (text_from, at) = (end, end);
+    }
+    if text_from < html.len() {
+        pieces.push((text_from, Piece::Text(&html[text_from..])));
+    }
+    pieces
+}
+
+/// What a `<details>` block shows for a summary when it has none of its own.
+pub(crate) const NO_SUMMARY: &str = "Details";
+
+/// The events as steps: see `Step`. A block's `<summary>` is the first thing in it; one
+/// without gets "Details". A block left open closes at the end of the page.
+fn details_steps(events: Events<'_>) -> Vec<Step<'_>> {
+    /// How far the summary of an open block has been read.
+    #[derive(PartialEq)]
+    enum Summary {
+        Awaited,
+        Open,
+        Done,
+    }
+    let mut steps: Vec<Step> = Vec::with_capacity(events.len());
+    // The blocks open: the index of each one's `Open` step.
+    let mut open: Vec<(usize, Summary)> = Vec::new();
+    // Something that is not a summary follows: the innermost block's summary is over.
+    fn content(steps: &mut Vec<Step>, open: &mut [(usize, Summary)]) {
+        if let Some((_, summary)) = open.last_mut()
+            && *summary == Summary::Awaited
+        {
+            steps.push(Step::Markdown(NO_SUMMARY.into(), 0));
+            steps.push(Step::SummaryEnd);
+            *summary = Summary::Done;
+        }
+    }
+    fn close(steps: &mut Vec<Step>, (index, summary): (usize, Summary)) {
+        match summary {
+            Summary::Awaited => {
+                steps.push(Step::Markdown(NO_SUMMARY.into(), 0));
+                steps.push(Step::SummaryEnd);
+            }
+            Summary::Open => steps.push(Step::SummaryEnd),
+            Summary::Done => {}
+        }
+        let at = steps.len();
+        if let Step::Open { close, .. } = &mut steps[index] {
+            *close = at;
+        }
+        steps.push(Step::Close);
+    }
+    for (event, range) in events {
+        let html = match &event {
+            Event::Html(html) | Event::InlineHtml(html) => Some(html),
+            _ => None,
+        };
+        let tagged = html.is_some_and(|html| {
+            let lower = html.to_ascii_lowercase();
+            lower.contains("<details")
+                || !open.is_empty() && lower.contains("details")
+                || !open.is_empty() && lower.contains("summary")
+        });
+        let Some(html) = html.filter(|_| tagged || !open.is_empty()) else {
+            if !matches!(
+                event,
+                Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock)
+            ) {
+                content(&mut steps, &mut open);
+            }
+            steps.push(Step::Event(event, range));
+            continue;
+        };
+        if spoiler_tag(html).is_some() || img_tag(html).is_some() || is_br(html) {
+            content(&mut steps, &mut open);
+            steps.push(Step::Event(event, range));
+            continue;
+        }
+        for (place, piece) in details_pieces(html) {
+            let at = range.start + place;
+            match piece {
+                Piece::Open(shown) => {
+                    content(&mut steps, &mut open);
+                    open.push((steps.len(), Summary::Awaited));
+                    steps.push(Step::Open {
+                        id: at,
+                        open: shown,
+                        close: usize::MAX,
+                    });
+                }
+                Piece::Summary => {
+                    if let Some((_, summary)) = open.last_mut()
+                        && *summary == Summary::Awaited
+                    {
+                        *summary = Summary::Open;
+                    }
+                }
+                Piece::SummaryEnd => {
+                    if let Some((_, summary)) = open.last_mut()
+                        && *summary == Summary::Open
+                    {
+                        *summary = Summary::Done;
+                        steps.push(Step::SummaryEnd);
+                    }
+                }
+                Piece::Close => {
+                    if let Some(block) = open.pop() {
+                        close(&mut steps, block);
+                    }
+                }
+                Piece::Text(text) if text.trim().is_empty() => {}
+                Piece::Text(text) if open.is_empty() => {
+                    let event = match &event {
+                        Event::Html(_) => Event::Html(text.to_string().into()),
+                        _ => Event::InlineHtml(text.to_string().into()),
+                    };
+                    steps.push(Step::Event(event, range.clone()));
+                }
+                Piece::Text(text) => {
+                    content(&mut steps, &mut open);
+                    steps.push(Step::Markdown(text.to_string(), at));
+                }
+            }
+        }
+    }
+    while let Some(block) = open.pop() {
+        close(&mut steps, block);
+    }
+    steps
+}
+
+/// A `<details>` block being drawn.
+struct Details {
+    /// Index into the renderer's spoilers.
+    spoiler: usize,
+    /// The step it closes at.
+    close: usize,
+    /// First line of its summary, and how many prefixes there were outside it.
+    line: usize,
+    prefixes: usize,
+}
+
 /// Narrowest a text column is squeezed to when a table is wider than the page.
 const MIN_TABLE_COLUMN: usize = 10;
 
@@ -418,6 +868,19 @@ struct Renderer<'a> {
     styles: Vec<Style>,
     /// How many `<mark>` tags are open; text written meanwhile is highlighted.
     marks: usize,
+    /// The inline spoiler being written (an index into `spoilers`), and whether it is shown.
+    spoiler: Option<(usize, bool)>,
+    spoilers: Vec<Spoiler>,
+    /// The `<details>` blocks open, innermost last.
+    details: Vec<Details>,
+    /// How many HTML blocks are open.
+    html_depth: usize,
+    /// The HTML block being read ends with a shown block's summary: no blank line between
+    /// that and what it hides.
+    no_gap: bool,
+    /// Markdown from inside a `<details>` block's own HTML is being drawn. Its places in the
+    /// source are rough, so its task boxes cannot be ticked.
+    nested: bool,
     links: Vec<Link>,
     cur_link: Option<usize>,
     images: Vec<ImageSlot>,
@@ -475,6 +938,11 @@ const MARK: Style = Style::new().fg(Color::Black).bg(Color::Yellow);
 /// First of the private-use characters that stand in for links in a diagram's source.
 const DIAGRAM_LINK_MARK: u32 = 0xE000;
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+/// Inline text that was hidden and is now shown: a band behind it says where it starts and
+/// ends, and that a click hides it again.
+const REVEALED: Style = Style::new().bg(Color::DarkGray);
+/// The triangle before a `<details>` block's summary.
+const DETAILS_MARK: Style = Style::new().fg(Color::Yellow);
 /// Lines and shapes of a diaBits diagram.
 const DIAGRAM: Style = Style::new().fg(Color::Cyan);
 /// The frame around an image; the UI recolors it when the image is selected.
@@ -552,6 +1020,7 @@ impl Renderer<'_> {
         }
         self.block_start = self.lines.len();
         self.need_blank = false;
+        self.no_gap = false;
         self.start_line();
     }
 
@@ -586,6 +1055,7 @@ impl Renderer<'_> {
                     text: text.to_string(),
                     style,
                     link,
+                    spoiler: self.spoiler.map(|(spoiler, _)| spoiler),
                 });
             }
             return;
@@ -593,6 +1063,11 @@ impl Renderer<'_> {
         self.cur.push(Span::styled(text.to_string(), style));
         self.cur_width += text.width();
         self.at_line_start = false;
+        if let Some((spoiler, _)) = self.spoiler {
+            self.spoilers[spoiler]
+                .spans
+                .push((self.lines.len(), self.cur.len() - 1));
+        }
         if let Some(link) = link {
             self.links[link]
                 .spans
@@ -611,6 +1086,16 @@ impl Renderer<'_> {
     fn write_styled(&mut self, text: &str, style: Style) {
         use unicode_width::UnicodeWidthChar;
         let link = self.cur_link;
+        // Hidden text is drawn as blocks of the same width; shown again, on a band.
+        let masked;
+        let (text, style) = match self.spoiler {
+            Some((_, false)) => {
+                masked = mask(text);
+                (masked.as_str(), DIM)
+            }
+            Some((_, true)) => (text, style.patch(REVEALED)),
+            None => (text, style),
+        };
         if self.table.is_some() {
             self.emit(&text.replace('\n', " "), style, link);
             return;
@@ -653,7 +1138,7 @@ impl Renderer<'_> {
     /// line too, so the word stays whole. Not when it would not fit there either.
     fn wrap_before(&mut self, w: usize) {
         let line = self.lines.len();
-        let mut tail: Vec<(String, Style, Option<usize>)> = Vec::new();
+        let mut tail: Vec<(String, Style, Option<usize>, Option<usize>)> = Vec::new();
         let mid_word = self.cur.len() > self.cur_prefix
             && self.cur.last().is_some_and(|s| !s.content.ends_with(' '));
         // The last span with a space in it: the word starts after that space.
@@ -668,20 +1153,34 @@ impl Renderer<'_> {
                 let link_of = |links: &[Link], span: usize| {
                     links.iter().position(|l| l.spans.contains(&(line, span)))
                 };
+                let spoiler_of = |spoilers: &[Spoiler], span: usize| {
+                    spoilers
+                        .iter()
+                        .position(|s| s.spans.contains(&(line, span)))
+                };
                 if at < self.cur[i].content.len() {
                     let link = link_of(&self.links, i);
                     tail.push((
                         self.cur[i].content[at..].to_string(),
                         self.cur[i].style,
                         link,
+                        spoiler_of(&self.spoilers, i),
                     ));
                 }
                 for j in i + 1..self.cur.len() {
                     let link = link_of(&self.links, j);
-                    tail.push((self.cur[j].content.to_string(), self.cur[j].style, link));
+                    tail.push((
+                        self.cur[j].content.to_string(),
+                        self.cur[j].style,
+                        link,
+                        spoiler_of(&self.spoilers, j),
+                    ));
                 }
                 for link in &mut self.links {
                     link.spans.retain(|&(l, span)| !(l == line && span > i));
+                }
+                for spoiler in &mut self.spoilers {
+                    spoiler.spans.retain(|&(l, span)| !(l == line && span > i));
                 }
                 self.cur.truncate(i + 1);
                 let kept = self.cur[i].content[..at].to_string();
@@ -691,14 +1190,16 @@ impl Renderer<'_> {
         }
         self.trim_trailing_space();
         self.newline();
-        for (text, style, link) in tail {
+        for (text, style, link, spoiler) in tail {
             self.cur_width += text.width();
             self.cur.push(Span::styled(text, style));
             self.at_line_start = false;
+            let span = (self.lines.len(), self.cur.len() - 1);
             if let Some(link) = link {
-                self.links[link]
-                    .spans
-                    .push((self.lines.len(), self.cur.len() - 1));
+                self.links[link].spans.push(span);
+            }
+            if let Some(spoiler) = spoiler {
+                self.spoilers[spoiler].spans.push(span);
             }
         }
     }
@@ -744,6 +1245,11 @@ impl Renderer<'_> {
     }
 
     fn start_link(&mut self, link_type: LinkType, dest: &str) {
+        if matches!(self.spoiler, Some((_, false))) {
+            // In hidden text a link is not one: where it goes would give it away.
+            self.push_style(Style::default());
+            return;
+        }
         let dest = wiki_dest(link_type, dest);
         let target = self.ctx.resolve(dest);
         let style = Self::link_style(&target);
@@ -798,6 +1304,11 @@ impl Renderer<'_> {
         } else {
             format!("[image: {alt}]")
         };
+        if matches!(self.spoiler, Some((_, false))) {
+            // Hidden with the text it is in.
+            self.write("image");
+            return;
+        }
         let Some(path) = self.ctx.image_path(dest) else {
             self.write(&placeholder);
             return;
@@ -1126,13 +1637,18 @@ impl Renderer<'_> {
             let chunk = &chunks[n];
             let line = lines.last_mut().expect("a line is always open");
             match line.last_mut() {
-                Some(last) if last.style == chunk.style && last.link == chunk.link => {
+                Some(last)
+                    if last.style == chunk.style
+                        && last.link == chunk.link
+                        && last.spoiler == chunk.spoiler =>
+                {
                     last.text.push_str(text);
                 }
                 _ => line.push(Chunk {
                     text: text.to_string(),
                     style: chunk.style,
                     link: chunk.link,
+                    spoiler: chunk.spoiler,
                 }),
             }
         });
@@ -1596,7 +2112,9 @@ impl Renderer<'_> {
                         } else {
                             chunk.style
                         };
+                        self.spoiler = chunk.spoiler.map(|spoiler| (spoiler, true));
                         self.emit(&chunk.text, style, chunk.link);
+                        self.spoiler = None;
                     }
                 }
                 if used < width {
@@ -1625,6 +2143,118 @@ impl Renderer<'_> {
                 self.newline();
             }
         }
+    }
+
+    /// Markdown from inside a `<details>` block's own HTML, found at `at` in the source.
+    fn nested(&mut self, text: &str, at: usize) {
+        let was = std::mem::replace(&mut self.nested, true);
+        for (event, range) in inline_events(text) {
+            self.event(event, at + range.start..at + range.end);
+        }
+        if let Some(held) = self.held.take() {
+            self.text(&held);
+        }
+        self.nested = was;
+    }
+
+    /// A `<details>` block opens: its summary follows, after a triangle that says whether
+    /// the rest is on show.
+    fn details_open(&mut self, id: usize, open: bool, close: usize) {
+        self.finish_line();
+        if self.need_blank && !self.lines.is_empty() {
+            self.blank_line();
+        }
+        self.need_blank = false;
+        let shown = self.ctx.spoiler_shown(id, open);
+        self.spoilers.push(Spoiler {
+            id,
+            shown,
+            spans: Vec::new(),
+        });
+        self.items.push(Item::Spoiler(self.spoilers.len() - 1));
+        self.details.push(Details {
+            spoiler: self.spoilers.len() - 1,
+            close,
+            line: self.lines.len(),
+            prefixes: self.prefixes.len(),
+        });
+        self.prefixes.push(Span::raw("  "));
+        let mark = if shown { "▼ " } else { "▶ " };
+        self.first_prefix = Some(Span::styled(mark, DETAILS_MARK));
+        self.start_line();
+    }
+
+    /// The summary of the innermost `<details>` block is written. When the block is hidden,
+    /// a band of blocks stands for the rest and the step to go on from is returned.
+    fn summary_end(&mut self) -> Option<usize> {
+        self.finish_line();
+        let details = self.details.last()?;
+        let (spoiler, close, first, outside) = (
+            details.spoiler,
+            details.close,
+            details.line,
+            details.prefixes,
+        );
+        let drawn = |lines: &[Line]| lines[first..].iter().any(|l| l.spans.len() > outside + 1);
+        if !drawn(&self.lines) {
+            self.write(NO_SUMMARY);
+            self.finish_line();
+        }
+        let shown = self.spoilers[spoiler].shown;
+        if !shown {
+            let band = |width: usize| Span::styled("▒".repeat(width), DIM);
+            let last = self.lines.len() - 1;
+            let used = self.lines[last].width();
+            let framed = self.lines[last]
+                .spans
+                .last()
+                .is_some_and(|s| s.style == FRAME);
+            if !framed && used + 5 <= self.width {
+                // On the summary's last line when there is room for it.
+                self.lines[last].spans.push(Span::raw(" "));
+                self.lines[last].spans.push(band(self.width - used - 1));
+            } else {
+                self.start_line();
+                self.cur
+                    .push(band(self.width.saturating_sub(self.cur_width).max(1)));
+                self.at_line_start = false;
+                self.newline();
+            }
+        }
+        // A click anywhere on the summary (or the band) shows or hides the block.
+        for line in first..self.lines.len() {
+            for span in outside..self.lines[line].spans.len() {
+                if !self.lines[line].spans[span].content.trim().is_empty() {
+                    self.spoilers[spoiler].spans.push((line, span));
+                }
+            }
+        }
+        self.first_prefix = None;
+        if !shown {
+            return Some(close);
+        }
+        // What it hides is drawn beside a dotted line, right under the summary.
+        if self.prefixes.len() > outside {
+            self.prefixes.truncate(outside + 1);
+            self.prefixes[outside] = Span::styled("┊ ", DIM);
+        }
+        self.start_line();
+        self.need_blank = false;
+        self.no_gap = self.html_depth > 0;
+        None
+    }
+
+    fn details_close(&mut self) {
+        let Some(details) = self.details.pop() else {
+            return;
+        };
+        self.finish_line();
+        self.prefixes.truncate(details.prefixes);
+        self.first_prefix = None;
+        self.spoiler = None;
+        self.no_gap = false;
+        self.start_line();
+        self.need_blank = true;
     }
 
     /// A run of text, with its anchors and `\\n` breaks.
@@ -1721,12 +2351,28 @@ impl Renderer<'_> {
                 if self.at_line_start {
                     self.start_line();
                 }
-                self.tasks.push(TaskSlot {
-                    line: self.lines.len(),
-                    span: self.prefixes.len().saturating_sub(1),
-                    source: range,
-                });
-                self.items.push(Item::Task(self.tasks.len() - 1));
+                if !self.nested {
+                    self.tasks.push(TaskSlot {
+                        line: self.lines.len(),
+                        span: self.prefixes.len().saturating_sub(1),
+                        source: range,
+                    });
+                    self.items.push(Item::Task(self.tasks.len() - 1));
+                }
+            }
+            Event::InlineHtml(html) if spoiler_tag(&html).is_some() => {
+                if spoiler_tag(&html) == Some(false) {
+                    self.spoiler = None;
+                } else if self.spoiler.is_none() {
+                    let shown = self.ctx.spoiler_shown(range.start, false);
+                    self.spoilers.push(Spoiler {
+                        id: range.start,
+                        shown,
+                        spans: Vec::new(),
+                    });
+                    self.items.push(Item::Spoiler(self.spoilers.len() - 1));
+                    self.spoiler = Some((self.spoilers.len() - 1, shown));
+                }
             }
             Event::InlineHtml(html) if is_br(&html) => self.line_break(),
             Event::InlineHtml(html) if mark_tag(&html).is_some() => {
@@ -1889,7 +2535,10 @@ impl Renderer<'_> {
                 self.emit(&format!("[^{name}]: "), style, None);
             }
             Tag::MetadataBlock(_) => self.skip_text = true,
-            Tag::HtmlBlock => self.start_block(),
+            Tag::HtmlBlock => {
+                self.html_depth += 1;
+                self.start_block();
+            }
             _ => {}
         }
     }
@@ -1901,9 +2550,17 @@ impl Renderer<'_> {
             TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell
         ) {
             self.marks = 0;
+            self.spoiler = None;
         }
         match tag {
-            TagEnd::Paragraph | TagEnd::HtmlBlock | TagEnd::FootnoteDefinition => self.end_block(),
+            TagEnd::Paragraph | TagEnd::FootnoteDefinition => self.end_block(),
+            TagEnd::HtmlBlock => {
+                self.html_depth = self.html_depth.saturating_sub(1);
+                self.end_block();
+                if std::mem::take(&mut self.no_gap) {
+                    self.need_blank = false;
+                }
+            }
             TagEnd::Heading(_) => {
                 if let Some((level, line, text)) = self.heading.take() {
                     self.headings.push(Heading {
@@ -2669,11 +3326,13 @@ mod tests {
                     text: text.into(),
                     style: Style::default(),
                     link: None,
+                    spoiler: None,
                 },
                 Chunk {
                     text: " more words".into(),
                     style: DIM,
                     link: None,
+                    spoiler: None,
                 },
             ];
             for width in 1..30 {
@@ -2923,5 +3582,292 @@ mod tests {
                 "p   │ q │ r",
             ]
         );
+    }
+
+    /// Shows what the page hides: everything, or the parts starting at the places given.
+    struct Showing(Option<Vec<usize>>);
+    impl Context for Showing {
+        fn resolve(&self, raw: &str) -> LinkTarget {
+            Ctx.resolve(raw)
+        }
+        fn title(&self, id: &str) -> String {
+            Ctx.title(id)
+        }
+        fn image_path(&self, raw: &str) -> Option<PathBuf> {
+            Ctx.image_path(raw)
+        }
+        fn image_size(&mut self, p: &Path, s: ImageSize, w: u16, h: u16) -> Option<(u16, u16)> {
+            Ctx.image_size(p, s, w, h)
+        }
+        fn spoiler_shown(&self, id: usize, open: bool) -> bool {
+            open || self.0.as_ref().is_none_or(|ids| ids.contains(&id))
+        }
+    }
+
+    /// The page with everything hidden as it starts, and with all of it shown.
+    fn hidden_and_shown(page: &str) -> (Rendered, Rendered) {
+        (
+            render(page, 40, 40, &mut Ctx),
+            render(page, 40, 40, &mut Showing(None)),
+        )
+    }
+
+    #[test]
+    fn a_details_block_is_hidden_behind_its_summary() {
+        let page = "before\n\n<details>\n<summary>Gore: the photo</summary>\n\n![injury](pic.png)\n\nSome **text** [[a/b]].\n\n</details>\n\nafter";
+        let (hidden, shown) = hidden_and_shown(page);
+        assert_eq!(
+            text(&hidden),
+            vec![
+                "before",
+                "",
+                "▶ Gore: the photo ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒",
+                "",
+                "after"
+            ]
+        );
+        // What is hidden is not on the page at all: no image to draw, no link to follow.
+        assert_eq!(hidden.items, vec![Item::Spoiler(0)]);
+        assert!(hidden.images.is_empty() && hidden.links.is_empty());
+        assert_eq!(
+            text(&shown),
+            vec![
+                "before",
+                "",
+                "▼ Gore: the photo",
+                "┊ ╭──────────╮",
+                "┊ │          │",
+                "┊ │          │",
+                "┊ │          │",
+                "┊ ╰──────────╯",
+                "┊ injury",
+                "┊",
+                "┊ Some text Page B.",
+                "",
+                "after"
+            ]
+        );
+        assert_eq!(
+            shown.items,
+            vec![Item::Spoiler(0), Item::Image(0), Item::Link(0)]
+        );
+        // It is known by where it starts in the source, and a click on its summary (the
+        // triangle, the words, the band) is a click on it.
+        assert_eq!((hidden.spoilers[0].id, shown.spoilers[0].id), (8, 8));
+        assert!(hidden.spoilers[0].spans.iter().all(|&(line, _)| line == 2));
+        assert_eq!(hidden.spoilers[0].spans.len(), 5);
+        // One part shown by its place, as the app does it.
+        let one = render(page, 40, 40, &mut Showing(Some(vec![8])));
+        assert_eq!(text(&one), text(&shown));
+    }
+
+    #[test]
+    fn details_need_no_blank_lines_and_take_markdown() {
+        let page = "before\n<details>\n<summary>Spoiler</summary>\nThe butler did it.\n- [ ] one\n- two\n</details>\nafter";
+        let (hidden, shown) = hidden_and_shown(page);
+        assert_eq!(
+            text(&hidden),
+            vec![
+                "before",
+                "",
+                "▶ Spoiler ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒",
+                "",
+                "after"
+            ]
+        );
+        assert_eq!(
+            text(&shown),
+            vec![
+                "before",
+                "",
+                "▼ Spoiler",
+                "┊ The butler did it.",
+                "┊",
+                "┊ ⬛ one",
+                "┊ • two",
+                "",
+                "after"
+            ]
+        );
+        // The task box is where it is in the file, the lines added for the parser aside.
+        assert_eq!(&page[shown.tasks[0].source.clone()], "[ ]");
+        // All on one line.
+        let (hidden, shown) = hidden_and_shown(
+            "<details><summary>One line</summary>The butler did it.</details>\nafter",
+        );
+        assert_eq!(
+            text(&hidden),
+            vec!["▶ One line ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒", "", "after"]
+        );
+        assert_eq!(
+            text(&shown),
+            vec!["▼ One line", "┊ The butler did it.", "", "after"]
+        );
+    }
+
+    #[test]
+    fn details_without_a_summary_open_ones_and_unclosed_ones() {
+        let (hidden, shown) = hidden_and_shown("<details>\n\nno summary\n\n</details>");
+        assert_eq!(
+            text(&hidden),
+            vec!["▶ Details ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒"]
+        );
+        assert_eq!(text(&shown), vec!["▼ Details", "┊ no summary"]);
+        // `open` starts it shown.
+        let (open, _) = hidden_and_shown(
+            "<details open>\n<summary>Starts open</summary>\n\ntext\n\n</details>",
+        );
+        assert_eq!(text(&open), vec!["▼ Starts open", "┊ text"]);
+        // Left open, it runs to the end of the page.
+        let (hidden, shown) = hidden_and_shown("<details>\n<summary>\nLong\n</summary>\n\ntext");
+        assert_eq!(
+            text(&hidden),
+            vec!["▶ Long ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒"]
+        );
+        assert_eq!(text(&shown), vec!["▼ Long", "┊ text"]);
+        // In a fenced block the tags are only text.
+        let (code, _) = hidden_and_shown("```\n<details>\n||x||\n```");
+        assert_eq!(text(&code), vec!["  <details>", "  ||x||"]);
+        assert!(code.spoilers.is_empty());
+    }
+
+    #[test]
+    fn a_summary_can_hold_an_image() {
+        let page = "<details>\n<summary>![thumb](t.png) A picture label</summary>\n\nsecret\n\n</details>\n\nafter";
+        let (hidden, shown) = hidden_and_shown(page);
+        assert_eq!(
+            text(&hidden),
+            vec![
+                "▶ ╭──────────╮",
+                "  │          │",
+                "  │          │",
+                "  │          │",
+                "  ╰──────────╯",
+                "  thumb",
+                "  A picture label ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒",
+                "",
+                "after"
+            ]
+        );
+        // The summary's image is on show either way; a click on it is a click on the block.
+        assert_eq!(hidden.items, vec![Item::Spoiler(0), Item::Image(0)]);
+        assert_eq!((hidden.images[0].line, hidden.images[0].x), (0, 3));
+        assert!(hidden.spoilers[0].spans.contains(&(2, 1)));
+        assert_eq!(text(&shown)[6..8], ["  A picture label", "┊ secret"]);
+        // As an <img> tag, with nothing else: the band gets a line of its own.
+        let (hidden, _) = hidden_and_shown(
+            "<details>\n<summary><img src=\"t.png\" width=\"50\"></summary>\n\nsecret\n\n</details>",
+        );
+        assert_eq!(hidden.images.len(), 1);
+        assert_eq!(
+            text(&hidden)[4..],
+            ["  ╰──────────╯", "  ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒"]
+        );
+    }
+
+    #[test]
+    fn details_nest_and_sit_in_lists() {
+        let page = "<details>\n<summary>Outer</summary>\n\nouter text\n\n<details>\n<summary>Inner</summary>\n\ninner text\n\n</details>\n\nmore outer\n\n</details>\n\nafter";
+        let (hidden, shown) = hidden_and_shown(page);
+        assert_eq!(
+            text(&hidden),
+            vec!["▶ Outer ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒", "", "after"]
+        );
+        assert_eq!(hidden.spoilers.len(), 1);
+        let lines = text(&shown);
+        let lines: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "▼ Outer",
+                "┊ outer text",
+                "┊",
+                "┊ ▼ Inner",
+                "┊ ┊ inner text",
+                "┊",
+                "┊ more outer",
+                "",
+                "after"
+            ]
+        );
+        // The outer one shown, the inner one still hidden.
+        let outer = render(page, 40, 40, &mut Showing(Some(vec![0])));
+        assert_eq!(text(&outer)[3], "┊ ▶ Inner ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒");
+        let (hidden, shown) = hidden_and_shown(
+            "- item\n\n  <details>\n  <summary>In a list</summary>\n\n  hidden in list\n\n  </details>\n- next",
+        );
+        assert_eq!(
+            text(&hidden)[2..],
+            ["  ▶ In a list ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒", "• next"]
+        );
+        assert_eq!(
+            text(&shown)[2..],
+            ["  ▼ In a list", "  ┊ hidden in list", "• next"]
+        );
+    }
+
+    #[test]
+    fn doubled_pipes_hide_text_in_a_line() {
+        let page = "The killer is ||the **butler** [[a/b]]|| and a || b or c||d|| e.";
+        let (hidden, shown) = hidden_and_shown(page);
+        // Blocks as wide as the words; a `||` with a space on its inner side is left alone.
+        assert_eq!(
+            text(&hidden),
+            vec!["The killer is ▒▒▒ ▒▒▒▒▒▒ ▒▒▒ and a || b", "or c▒ e."]
+        );
+        assert_eq!(hidden.items, vec![Item::Spoiler(0), Item::Spoiler(1)]);
+        assert!(hidden.links.is_empty());
+        assert_eq!(
+            text(&shown),
+            vec!["The killer is the butler Page B and a ||", "b or cd e."]
+        );
+        assert_eq!(
+            shown.items,
+            vec![Item::Spoiler(0), Item::Link(0), Item::Spoiler(1)]
+        );
+        assert_eq!(hidden.spoilers[0].id, 14);
+        // Every span of the hidden text is the spoiler's, on whichever line it wrapped to.
+        let page = "Some words to fill the first line and ||hidden words that wrap||";
+        let (hidden, _) = hidden_and_shown(page);
+        assert_eq!(
+            text(&hidden),
+            vec![
+                "Some words to fill the first line and",
+                "▒▒▒▒▒▒ ▒▒▒▒▒ ▒▒▒▒ ▒▒▒▒"
+            ]
+        );
+        let lines: Vec<usize> = hidden.spoilers[0].spans.iter().map(|s| s.0).collect();
+        assert!(!lines.is_empty() && lines.iter().all(|&line| line == 1));
+        // At the start and the end of a line, which is no table row; code keeps its pipes
+        // but can be hidden; a pair must close in its own paragraph.
+        let (hidden, _) =
+            hidden_and_shown("||all of it||\n\n`||code||` and ||`code`||\n\n||open\n\nend||");
+        assert_eq!(
+            text(&hidden),
+            vec![
+                "▒▒▒ ▒▒ ▒▒",
+                "",
+                "||code|| and ▒▒▒▒",
+                "",
+                "||open",
+                "",
+                "end||"
+            ]
+        );
+        // An image hidden with the text it is in.
+        let (hidden, shown) = hidden_and_shown("see ||![x](pic.png)||");
+        assert_eq!(text(&hidden), vec!["see ▒▒▒▒▒"]);
+        assert!(hidden.images.is_empty());
+        assert_eq!(shown.images.len(), 1);
+    }
+
+    #[test]
+    fn hidden_text_in_a_table_cell_escapes_its_pipes() {
+        let page = "| a | b |\n|---|---|\n| who | \\|\\|the butler\\|\\| did |";
+        let (hidden, shown) = hidden_and_shown(page);
+        assert_eq!(text(&hidden)[2], "who │ ▒▒▒ ▒▒▒▒▒▒ did");
+        assert_eq!(text(&shown)[2], "who │ the butler did");
+        assert_eq!(hidden.items, vec![Item::Spoiler(0)]);
+        assert_eq!(hidden.spoilers[0].spans, vec![(2, 2)]);
     }
 }

@@ -237,6 +237,20 @@ main.page { padding: 18px clamp(16px, 4vw, 48px) 80px; min-width: 0; container-t
 .content th[align="right"], .content td[align="right"] { text-align: right; }
 .content td img { max-width: min(50cqw, 100%); display: block; }
 .content mark { background: var(--mark); color: inherit; border-radius: 2px; }
+/* What a page hides until asked: <details> blocks and ||text||. */
+.content details { margin: 0 0 1em; }
+.content details > summary { cursor: pointer; font-weight: 600; }
+.content details > summary img { vertical-align: middle; cursor: pointer; }
+.content details:not([open]) {
+  background: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--muted) 22%, transparent) 4px 8px);
+  border-radius: 4px; padding: 2px 6px;
+}
+.content details[open] { border-left: 2px dotted var(--line); padding-left: .8em; }
+.content details[open] > summary { margin: 0 0 .6em -.8em; padding-left: .8em; }
+.content .spoiler { border-radius: 3px; cursor: pointer; padding: 0 2px; }
+.content .spoiler:not(.shown) { background: var(--muted); color: transparent; user-select: none; }
+.content .spoiler:not(.shown) * { visibility: hidden; }
+.content .spoiler.shown { background: color-mix(in srgb, var(--muted) 25%, transparent); }
 /* Text the page itself highlights with <mark>…</mark>. */
 .content .hl, .content .hl code, .content .hl a { background: #ffe14d; color: #000; }
 .content .hl { border-radius: 2px; padding: 0 1px; }
@@ -2045,13 +2059,33 @@ function stripFrontMatter(text) {
 // (![alt|300x200](pic.png)) is escaped on those rows too. On any line, an image's size written
 // after its path (![alt](pic.png =300x200), as in an Azure DevOps wiki) is put in quotes, which
 // makes it the image's title: the parser would not take the image for one otherwise.
+// For each line, whether it is part of a table: the line above a rule row (|---|---|), the
+// rule, and the lines after it up to a blank one. Mirrors table_lines in src/wiki.rs.
+function tableLines(lines) {
+  const isRule = (line) => {
+    line = line.replace(/^[\s>]+/, "");
+    return line.includes("-") && line.includes("|") && /^[|\-: \t]*$/.test(line);
+  };
+  const inTable = lines.map(() => false);
+  for (let rule = 1; rule < lines.length; rule++) {
+    if (inTable[rule] || !isRule(lines[rule]) || !lines[rule - 1].includes("|")) continue;
+    inTable[rule - 1] = true;
+    for (let i = rule; i < lines.length && lines[i].trim(); i++) inTable[i] = true;
+  }
+  return inTable;
+}
+
 function escapeLinkPipes(text) {
   let inFence = false;
-  return text.split("\n").map((line) => {
+  const lines = text.split("\n"), inTable = tableLines(lines);
+  return lines.map((line, number) => {
     const trimmed = line.trim();
     if (/^(```|~~~)/.test(trimmed)) inFence = !inFence;
     const tableRow = trimmed.startsWith("|") || trimmed.endsWith("|");
-    const pipes = tableRow && (line.includes("[[") || line.includes("{#") || line.includes("||") || line.includes("!["));
+    // Only in a table does a doubled pipe span cells: on a line of text that starts or ends
+    // with ||, the pair hides the text between.
+    const spans = tableRow && inTable[number];
+    const pipes = tableRow && (line.includes("[[") || line.includes("{#") || (spans && line.includes("||")) || line.includes("!["));
     const sized = line.includes("](") && line.includes(" =");
     if (inFence || !(pipes || sized)) return line;
     // Code spans are left as written: only the text between them is looked at.
@@ -2074,7 +2108,7 @@ function escapeLinkPipes(text) {
       const c = escaped[i], wasEscaped = out.endsWith("\\");
       out += c;
       if (c === "`") inCode = !inCode;
-      else if (c === "|" && !wasEscaped && !inCode && escaped[i + 1] === "|") out += " << ";
+      else if (spans && c === "|" && !wasEscaped && !inCode && escaped[i + 1] === "|") out += " << ";
     }
     return out;
   }).join("\n");
@@ -2146,7 +2180,97 @@ function imgTag(html) {
 }
 
 // What a page is parsed from: its text past the front matter, link pipes escaped.
-const parsable = (text) => escapeLinkPipes(stripFrontMatter(text));
+// Whether a source line opens or closes a <details> block or its <summary>, so that what
+// follows it should be read as Markdown. A <summary> whose text runs on to the next line is
+// left alone until it closes. Mirrors is_details_line in src/markdown.rs.
+function isDetailsLine(line) {
+  line = line.trimStart().toLowerCase();
+  const tag = (name) => line.startsWith(name) && /^[>\s]/.test(line.slice(name.length));
+  return tag("<details") || tag("</details") || tag("</summary") || (tag("<summary") && line.includes("</summary"));
+}
+
+// A blank line after every <details> / <summary> line that has none (outside fenced code):
+// without one, the lines that follow are part of the HTML block and their Markdown is not
+// read.
+function spaceDetails(text) {
+  let inFence = false;
+  const lines = text.split("\n"), out = [];
+  lines.forEach((line, i) => {
+    if (/^(```|~~~)/.test(line.trim())) inFence = !inFence;
+    out.push(line);
+    if (!inFence && i + 1 < lines.length && isDetailsLine(line) && lines[i + 1].trim()) out.push("");
+  });
+  return out.join("\n");
+}
+
+// A piece of HTML cut at its <details> and <summary> tags: [kind, text, place], kind being
+// "open" (text "open" when it has that attribute), "close", "summary", "summaryEnd" or
+// "text". Mirrors details_pieces in src/markdown.rs.
+function detailsPieces(html) {
+  const pieces = [], tag = /<(\/?)(details|summary)(?=[\s>\/])([^>]*)>/gi;
+  let from = 0, m;
+  while ((m = tag.exec(html))) {
+    if (m.index > from) pieces.push(["text", html.slice(from, m.index), from]);
+    const details = m[2].toLowerCase() === "details";
+    if (details && !m[1]) pieces.push(["open", /(^|\s)open(=|\s|$)/i.test(m[3]) ? "open" : "", m.index]);
+    else pieces.push([details ? "close" : m[1] ? "summaryEnd" : "summary", "", m.index]);
+    from = tag.lastIndex;
+  }
+  if (from < html.length) pieces.push(["text", html.slice(from), from]);
+  return pieces;
+}
+
+// The parts of a page's source that are hidden until asked for, as [start, end, label]:
+// what a <details> block holds after its summary (with that summary, or "Details"), unless
+// it starts open, and the text between a pair of || on one line (no label). Not in fenced
+// code. Mirrors hidden_parts in src/wiki.rs.
+function hiddenParts(text) {
+  const parts = [], open = [];
+  let inSummary = false, inFence = false, start = 0;
+  const close = (at) => {
+    const block = open.pop();
+    if (!block || !block.hides || open.some((outer) => outer.hides)) return;
+    const label = block.label.replace(/<[^>]*>/g, "").split(/\s+/).filter(Boolean).join(" ") || "Details";
+    parts.push([block.content == null ? at : block.content, at, label]);
+  };
+  for (const line of text.split("\n")) {
+    const from = start;
+    start += line.length + 1;
+    if (/^(```|~~~)/.test(line.trim())) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    for (const [kind, piece, place] of detailsPieces(line)) {
+      const at = from + place, block = open[open.length - 1];
+      if (kind === "open") open.push({ hides: !piece, label: "", content: null, summaryDone: false });
+      else if (kind === "summary") inSummary = !!block && !block.summaryDone && block.content == null;
+      else if (kind === "summaryEnd") { if (inSummary && block) block.summaryDone = true; inSummary = false; }
+      else if (kind === "close") { inSummary = false; close(at); }
+      else if (block && inSummary) block.label += piece;
+      else if (block && block.content == null && piece.trim()) block.content = at;
+    }
+    // In a table cell the pipes are escaped (\|\|hidden\|\|).
+    const pair = /\|\||\\\|\\\|/g;
+    const next = (at) => { pair.lastIndex = at; const m = pair.exec(line); return m && [m.index, m[0].length]; };
+    let rest = 0, found;
+    while ((found = next(rest))) {
+      const first = found[0] + found[1];
+      rest = first;
+      if (first >= line.length || /\s/.test(line[first])) continue;
+      let search = first, second;
+      while ((second = next(search))) {
+        search = second[0] + second[1];
+        if (second[0] > first && !/\s/.test(line[second[0] - 1])) {
+          parts.push([from + first, from + second[0], ""]);
+          rest = search;
+          break;
+        }
+      }
+    }
+  }
+  while (open.length) close(text.length);
+  return parts;
+}
+
+const parsable = (text) => escapeLinkPipes(spaceDetails(stripFrontMatter(text)));
 
 // The page's `# Heading`, if that is the first line of the file (YAML front matter and blank
 // lines before it aside). A `# Heading` further down is an ordinary heading, and the page is
@@ -2398,15 +2522,29 @@ class Wiki {
       const title = page.title.toLowerCase(), text = page.text.toLowerCase();
       const inTitle = words.every((w) => title.includes(w));
       if (!inTitle && !words.every((w) => title.includes(w) || text.includes(w))) continue;
-      let snippet = "";
-      for (const line of page.text.split(/\r?\n/)) {
-        const at = line.toLowerCase().indexOf(words[0]);
+      // The first line with the word that is on show; if every one is hidden (in a
+      // <details> block, between ||), only where: a result gives nothing away.
+      let snippet = "", under = "", from = 0;
+      const hidden = hiddenParts(page.text);
+      const partAt = (i) => hidden.find(([a, b]) => i >= a && i < b);
+      for (const whole of page.text.split("\n")) {
+        const lineStart = from;
+        from += whole.length + 1;
+        const at = whole.toLowerCase().indexOf(words[0]);
         if (at < 0) continue;
+        const part = partAt(lineStart + at);
+        if (part) {
+          under = under || (part[2] ? `▒▒ hidden under: ${part[2]}` : "▒▒ in hidden text");
+          continue;
+        }
+        // Anything else hidden on the line is blocked out.
+        const line = [...whole].map((c, i) => (!/\s/.test(c) && partAt(lineStart + i) ? "▒" : c)).join("").replace(/\r$/, "");
         const start = Math.max(0, at - 25), end = Math.min(line.length, at + words[0].length + 45);
         snippet = (start > 0 ? "…" : "") + line.slice(start, end) + (end < line.length ? "…" : "");
         snippet = snippet.split(/\s+/).filter(Boolean).join(" ");
         break;
       }
+      snippet = snippet || under;
       if (!inTitle && !snippet) continue;
       hits.push({ id: page.id, title: page.title, inTitle, snippet });
     }
@@ -2477,7 +2615,27 @@ const anchorExtension = {
   renderer(token) { return `<a id="h-${esc(render.slug(token.name))}" class="anchor">${esc(token.text)}</a>`; },
 };
 
-md.use({ extensions: [wikiLinkExtension, newlineExtension, anchorExtension] });
+// ||text|| is hidden until clicked. The first pair has text right after it and the second
+// has text right before it, both in the same paragraph, so "a || b" is left as written. In
+// a table row, where || spans cells, they are written \|\|.
+const spoilerExtension = {
+  name: "spoiler",
+  level: "inline",
+  start(src) { const i = src.indexOf("||"); return i < 0 ? undefined : i; },
+  tokenizer(src) {
+    const m = /^\|\|(?=\S)([\s\S]*?\S)\|\|/.exec(src);
+    if (!m) return undefined;
+    return { type: "spoiler", raw: m[0], tokens: this.lexer.inlineTokens(m[1]) };
+  },
+  renderer(token) {
+    render.spoilers++;
+    const inner = this.parser.parseInline(token.tokens);
+    render.spoilers--;
+    return `<span class="spoiler" role="button" tabindex="0" title="Hidden: click to show">${inner}</span>`;
+  },
+};
+
+md.use({ extensions: [wikiLinkExtension, newlineExtension, anchorExtension, spoilerExtension] });
 
 // Every link target in the document, in order, without duplicates.
 function extractLinks(text) {
@@ -2509,8 +2667,15 @@ const render = {
   // The source of each diaBits block on the page, to draw it again when the width changes.
   diagrams: [],
   slugs: new Map(),
+  // The <details> blocks open where the page is being drawn, innermost last, and how many
+  // ||spoilers|| deep the text being drawn is.
+  details: [],
+  spoilers: 0,
 
   noteLink(target) {
+    // A link in a hidden part is not listed beside the page: where it goes would give it away.
+    const last = this.details.length - 1;
+    if (this.spoilers || this.details.some((d, i) => d.hides && !(i === last && d.summary === "open"))) return;
     const key = target.kind === "page" ? "p:" + target.id : target.kind === "external" ? "e:" + target.url
       : target.kind === "image" ? "i:" + target.path : "m:" + target.raw;
     if (!this.links.some((l) => l.key === key)) this.links.push({ key, ...target });
@@ -2552,6 +2717,39 @@ const render = {
     while (this.slugs.has(s)) s = `${base}-${n++}`;
     this.slugs.set(s, true);
     return s;
+  },
+
+  // <details> blocks, whose <summary> stays on show and whose rest is hidden until the
+  // summary is clicked (<details open> starts shown): the tags go through as they are, and
+  // the browser does the rest. Text on a line with a tag is Markdown; any other HTML there
+  // is shown as text, as everywhere.
+  detailsHtml(token) {
+    let out = "";
+    for (const [kind, text] of detailsPieces(token.text)) {
+      const block = this.details[this.details.length - 1];
+      if (kind === "open") {
+        this.details.push({ summary: "awaited", hides: !text });
+        out += text ? "<details open data-open>" : "<details>";
+      } else if (kind === "summary") {
+        if (block && block.summary === "awaited") { block.summary = "open"; out += "<summary>"; }
+      } else if (kind === "summaryEnd") {
+        if (block && block.summary === "open") { block.summary = "done"; out += "</summary>"; }
+      } else if (kind === "close") {
+        if (!block) continue;
+        this.details.pop();
+        out += (block.summary === "open" ? "</summary>" : "") + "</details>\n";
+      } else if (!text.trim()) {
+        continue;
+      } else if (!block) {
+        out += token.block ? `<p>${esc(text)}</p>\n` : esc(text);
+      } else if (block.summary === "open" || !token.block) {
+        out += md.parseInline(text);
+      } else {
+        block.summary = "done";
+        out += md.parse(text);
+      }
+    }
+    return out;
   },
 
   imageHtml({ href, alt, title, size }) {
@@ -2617,6 +2815,7 @@ md.use({
     html(token) {
       if (!token.block && /^<br\s*\/?>$/i.test(token.text.trim())) return "<br>";
       if (token.markTag) return "";
+      if (/<\/?(details|summary)[\s>\/]/i.test(token.text)) return render.detailsHtml(token);
       const img = imgTag(token.text);
       if (img && token.block) return `<figure>${render.imageHtml(img)}${img.alt ? `<figcaption>${esc(img.alt)}</figcaption>` : ""}</figure>\n`;
       if (img) return render.imageHtml(img);
@@ -2870,6 +3069,8 @@ function renderPage(wiki, source, id) {
   render.links = [];
   render.diagrams = [];
   render.slugs = new Map();
+  render.details = [];
+  render.spoilers = 0;
   let tokens = md.lexer(parsable(page.text));
   // The first thing on the page is its title heading: shown above the page instead.
   const first = tokens.findIndex((t) => t.type !== "space");
@@ -3265,7 +3466,8 @@ function scrollToAnchor(anchor) {
 
 function hydrateImages(root) {
   root.querySelectorAll("img").forEach((img) => {
-    img.addEventListener("click", () => openImage(img.src, img.alt));
+    // A picture in a <details> summary is part of it: a click shows or hides the block.
+    img.addEventListener("click", () => { if (!img.closest("summary")) openImage(img.src, img.alt); });
     // The size the page asks for: set as a width and a shape, so the image still shrinks in
     // that shape when the page is narrower (max-width in the style sheet).
     if (img.dataset.size) {
@@ -3490,12 +3692,23 @@ async function openImageFile(path) {
   }
 }
 
+// z: show everything the page hides (<details> blocks, ||text||), or put it back as it was.
+function showHidden() {
+  const content = $("content");
+  if (!content) return;
+  const show = !content.dataset.shown;
+  if (show) content.dataset.shown = "1"; else delete content.dataset.shown;
+  content.querySelectorAll("details").forEach((d) => { d.open = show || d.hasAttribute("data-open"); });
+  content.querySelectorAll(".spoiler").forEach((s) => s.classList.toggle("shown", show));
+}
+
 function showHelp() {
   const o = $("overlay");
   const keys = [
     ["s or /", "search the wiki (all words must match)"],
     ["↑ ↓ Enter", "pick a search result; the page opens at the match"],
     ["v", "toggle the page's Markdown source"],
+    ["z", "show everything the page hides / hide it again (a click for one)"],
     ["H", "home page"],
     ["b / f", "back / forward"],
     ["w", "wiki report: broken links and orphan pages"],
@@ -3534,6 +3747,12 @@ function wire() {
     if (a) { e.preventDefault(); scrollToAnchor(a.dataset.anchor); }
     const image = e.target.closest("a[data-image]");
     if (image) { e.preventDefault(); openImageFile(image.dataset.image); }
+    // Hidden text shows on a click, and hides again on another (a link in it is a link).
+    const spoiler = e.target.closest(".spoiler");
+    if (spoiler && !(spoiler.classList.contains("shown") && e.target.closest("a"))) {
+      e.preventDefault();
+      spoiler.classList.toggle("shown");
+    }
     if (!e.target.closest(".search")) $("results").classList.add("hidden");
   });
   const search = $("search");
@@ -3561,6 +3780,10 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     if (e.target.closest("input, textarea") || e.ctrlKey || e.metaKey || e.altKey || !state.wiki || $("app").classList.contains("hidden")) return;
     if (e.key === "Escape") return closeOverlay();
+    if ((e.key === "Enter" || e.key === " ") && e.target.classList.contains("spoiler")) {
+      e.preventDefault();
+      return e.target.classList.toggle("shown");
+    }
     const actions = {
       s: () => search.focus(), "/": () => search.focus(),
       v: () => $("source-btn")?.click(),
@@ -3568,6 +3791,7 @@ function wire() {
       b: () => history.back(), f: () => history.forward(),
       w: () => { saveScroll(); location.hash = "#/:report"; },
       r: reload,
+      z: showHidden,
       "?": showHelp,
     };
     if (actions[e.key]) { e.preventDefault(); actions[e.key](); }

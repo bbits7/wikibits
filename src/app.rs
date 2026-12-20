@@ -343,6 +343,15 @@ pub struct App {
     pub hscroll: usize,
     /// Selected entry of `rendered.items`.
     pub sel: Option<usize>,
+    /// The hidden parts of the page (`<details>`, `||text||`) that were clicked: each is
+    /// shown if the page starts it hidden, hidden if it starts it shown. By where they start
+    /// in the source.
+    spoilers_flipped: std::collections::HashSet<usize>,
+    /// `z` was pressed: every hidden part is on show.
+    spoilers_shown: bool,
+    /// The page those two are about, and the length of its source: another page, or the
+    /// same one changed, starts with everything hidden again.
+    spoilers_of: Option<(String, usize)>,
     pub content_height: usize,
     pub popup: Option<ImagePopup>,
 
@@ -415,6 +424,9 @@ impl App {
             history: Vec::new(),
             future: Vec::new(),
             rendered: None,
+            spoilers_flipped: Default::default(),
+            spoilers_shown: false,
+            spoilers_of: None,
             render_width: 0,
             render_height: 0,
             scroll: 0,
@@ -706,12 +718,20 @@ impl App {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        let of = Some((id.clone(), text.len()));
+        if self.spoilers_of != of {
+            self.spoilers_of = of;
+            self.spoilers_flipped.clear();
+            self.spoilers_shown = false;
+        }
         let mut ctx = RenderCtx {
             wiki: &self.wiki,
             page: &id,
             page_dir,
             picker: self.picker.as_ref(),
             images: &mut self.images,
+            spoilers_flipped: &self.spoilers_flipped,
+            spoilers_shown: self.spoilers_shown,
         };
         self.rendered = Some(if self.raw {
             markdown::render_raw(&text, self.render_width)
@@ -1049,6 +1069,10 @@ impl App {
                 .map(|&(line, span)| span_column(line, span)),
             Item::Image(i) => Some(rendered.images[i].x as usize),
             Item::Task(t) => Some(span_column(rendered.tasks[t].line, rendered.tasks[t].span)),
+            Item::Spoiler(s) => rendered.spoilers[s]
+                .spans
+                .first()
+                .map(|&(line, span)| span_column(line, span)),
         }
     }
 
@@ -1059,7 +1083,57 @@ impl App {
             Item::Link(l) => rendered.links[l].spans.first().map(|(line, _)| *line),
             Item::Image(i) => Some(rendered.images[i].line),
             Item::Task(t) => Some(rendered.tasks[t].line),
+            Item::Spoiler(s) => rendered.spoilers[s].spans.first().map(|(line, _)| *line),
         }
+    }
+
+    /// Show a hidden part of the page (a `<details>` block, `||text||`), or hide it again.
+    fn toggle_spoiler(&mut self, index: usize) {
+        let Some(spoiler) = self.rendered.as_ref().and_then(|r| r.spoilers.get(index)) else {
+            return;
+        };
+        let (id, shown) = (spoiler.id, spoiler.shown);
+        if !self.spoilers_flipped.remove(&id) {
+            self.spoilers_flipped.insert(id);
+        }
+        // What comes before it on the page is as it was, so the view and the selection stay.
+        self.rerender_in_place();
+        self.status = if shown { "Hidden again" } else { "Shown" }.into();
+    }
+
+    /// `z`: show everything the page hides, or hide it all again.
+    pub fn toggle_all_spoilers(&mut self) {
+        if self.raw {
+            self.status = "The source shows everything (v for the page)".into();
+            return;
+        }
+        if self.rendered.as_ref().is_none_or(|r| r.spoilers.is_empty()) && !self.spoilers_shown {
+            self.status = "Nothing is hidden on this page".into();
+            return;
+        }
+        self.spoilers_shown = !self.spoilers_shown;
+        self.spoilers_flipped.clear();
+        let place = self.place();
+        self.render_current();
+        let scroll = place.and_then(|p| self.line_at(p)).unwrap_or(self.scroll);
+        self.scroll = scroll.min(self.max_scroll());
+        self.sel = None;
+        self.select = None;
+        self.rebuild_related();
+        self.status = if self.spoilers_shown {
+            "Showing everything hidden on this page (z hides it again)"
+        } else {
+            "Hidden again"
+        }
+        .into();
+    }
+
+    fn rerender_in_place(&mut self) {
+        let scroll = self.scroll;
+        self.render_current();
+        self.scroll = scroll.min(self.max_scroll());
+        self.select = None;
+        self.rebuild_related();
     }
 
     /// Flip a task-list checkbox in the page file.
@@ -1112,7 +1186,7 @@ impl App {
     pub fn next_item(&mut self) {
         let count = self.rendered.as_ref().map_or(0, |r| r.items.len());
         if count == 0 {
-            self.status = "No links or images on this page".into();
+            self.status = "Nothing to select on this page".into();
             return;
         }
         let next = match self.sel {
@@ -1125,7 +1199,7 @@ impl App {
     pub fn prev_item(&mut self) {
         let count = self.rendered.as_ref().map_or(0, |r| r.items.len());
         if count == 0 {
-            self.status = "No links or images on this page".into();
+            self.status = "Nothing to select on this page".into();
             return;
         }
         let prev = match self.sel {
@@ -1176,6 +1250,7 @@ impl App {
             }
             Some(Item::Image(i)) => self.open_image(i),
             Some(Item::Task(t)) => self.toggle_task(t),
+            Some(Item::Spoiler(s)) => self.toggle_spoiler(s),
             None => self.status = "Select a link, image or task first (n / p)".into(),
         }
     }
@@ -1183,6 +1258,29 @@ impl App {
     /// The link or image under a content cell, if any.
     fn item_at(&self, line: usize, col: u16) -> Option<usize> {
         let rendered = self.rendered.as_ref()?;
+        let span_at = |line: usize| {
+            let mut acc = 0u16;
+            rendered.lines.get(line)?.spans.iter().position(|s| {
+                let w = s.width() as u16;
+                let hit = col >= acc && col < acc + w;
+                acc += w;
+                hit
+            })
+        };
+        // A click on a `<details>` summary shows or hides the block, on a picture in it too;
+        // a link there, or in text that was hidden, is still a link.
+        if let Some(span) = span_at(line)
+            && !rendered
+                .links
+                .iter()
+                .any(|l| l.spans.contains(&(line, span)))
+            && let Some(s) = rendered
+                .spoilers
+                .iter()
+                .position(|s| s.spans.contains(&(line, span)))
+        {
+            return rendered.items.iter().position(|it| *it == Item::Spoiler(s));
+        }
         if let Some(i) = rendered.images.iter().position(|s| {
             line >= s.line
                 && line <= s.line + s.height as usize + 1
@@ -1514,10 +1612,19 @@ impl App {
         let id = id.as_str();
         let mut section = Vec::new();
         let mut seen: Vec<LinkTarget> = Vec::new();
+        // While part of the page is hidden, only the links on show are listed: where a
+        // hidden one goes would give it away.
+        let on_show = self
+            .rendered
+            .as_ref()
+            .filter(|r| !self.raw && r.spoilers.iter().any(|s| !s.shown));
         if let Some(page) = self.wiki.pages.get(id) {
             for raw in &page.links {
                 let target = self.wiki.resolve(id, raw);
                 if seen.contains(&target) || matches!(&target, LinkTarget::Page(p) if p == id) {
+                    continue;
+                }
+                if on_show.is_some_and(|r| !r.links.iter().any(|l| l.target == target)) {
                     continue;
                 }
                 section.push(match &target {
@@ -2982,6 +3089,7 @@ impl App {
             KeyCode::Char('b') | KeyCode::Backspace => self.back(),
             KeyCode::Char('f') => self.forward(),
             KeyCode::Char('v') => self.toggle_raw(),
+            KeyCode::Char('z') => self.toggle_all_spoilers(),
             KeyCode::Char('r') => {
                 self.reload();
                 self.status = "Reloaded".into();
@@ -3413,6 +3521,8 @@ struct RenderCtx<'a> {
     page_dir: PathBuf,
     picker: Option<&'a Picker>,
     images: &'a mut HashMap<(PathBuf, ImageSize, u16, u16), Option<Rc<SlicedProtocol>>>,
+    spoilers_flipped: &'a std::collections::HashSet<usize>,
+    spoilers_shown: bool,
 }
 
 impl markdown::Context for RenderCtx<'_> {
@@ -3422,6 +3532,10 @@ impl markdown::Context for RenderCtx<'_> {
 
     fn title(&self, id: &str) -> String {
         self.wiki.title(id)
+    }
+
+    fn spoiler_shown(&self, id: usize, open: bool) -> bool {
+        (open || self.spoilers_shown) != self.spoilers_flipped.contains(&id)
     }
 
     fn image_path(&self, raw: &str) -> Option<PathBuf> {
@@ -3879,5 +3993,80 @@ mod tests {
             "../shot.png"
         );
         assert_eq!(relative_path("notes", "notes/pics/b.jpg"), "pics/b.jpg");
+    }
+
+    #[test]
+    fn hidden_parts_show_on_a_click_or_enter_and_all_at_once_with_z() {
+        let page = "# Home\n\nIt was ||the butler|| all along.\n\n<details>\n<summary>The ending</summary>\n\nEveryone goes home. [[other]]\n\n</details>\n\nThe end.\n";
+        let mut app = app_with(&[("index", page), ("other", "# Other")], "spoilers");
+        let lines = |app: &App| -> Vec<String> {
+            let rendered = app.rendered.as_ref().unwrap();
+            rendered.lines.iter().map(|l| l.to_string()).collect()
+        };
+        let key = |app: &mut App, code: KeyCode| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        let click = |app: &mut App, column: u16, row: u16| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                app.handle_mouse(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                });
+            }
+        };
+        let hidden = vec![
+            "It was ▒▒▒ ▒▒▒▒▒▒ all along.",
+            "",
+            "▶ The ending ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒",
+            "",
+            "The end.",
+        ];
+        assert_eq!(lines(&app), hidden);
+        // A link in a hidden part is not listed beside the page until that part is shown.
+        let listed = |app: &App| {
+            app.related
+                .iter()
+                .any(|row| matches!(row, RelatedRow::Page(id) if id == "other"))
+        };
+        assert!(!listed(&app));
+        // A click on the blocks shows the words; a click on the words hides them again.
+        click(&mut app, 8, 0);
+        assert_eq!(lines(&app)[0], "It was the butler all along.");
+        click(&mut app, 12, 0);
+        assert_eq!(lines(&app), hidden);
+        // n reaches the block after the text; Enter opens it and it stays selected.
+        app.focus = Focus::Content;
+        app.sel = None;
+        key(&mut app, KeyCode::Char('n'));
+        key(&mut app, KeyCode::Char('n'));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            lines(&app)[2..5],
+            ["▼ The ending", "┊ Everyone goes home. Other", ""]
+        );
+        assert_eq!(lines(&app)[0], hidden[0]);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(lines(&app), hidden);
+        // z shows it all, and a click still hides one part; z again hides everything.
+        key(&mut app, KeyCode::Char('z'));
+        assert_eq!(lines(&app)[0], "It was the butler all along.");
+        assert_eq!(lines(&app)[3], "┊ Everyone goes home. Other");
+        assert!(listed(&app));
+        click(&mut app, 3, 2);
+        assert_eq!(lines(&app)[0], "It was the butler all along.");
+        assert!(lines(&app)[2].starts_with("▶ The ending ▒"));
+        key(&mut app, KeyCode::Char('z'));
+        assert_eq!(lines(&app), hidden);
+        // Shown, then away to another page and back: hidden again.
+        click(&mut app, 6, 2);
+        assert_eq!(lines(&app)[3], "┊ Everyone goes home. Other");
+        app.open("other", true);
+        app.back();
+        assert_eq!(lines(&app), hidden);
     }
 }

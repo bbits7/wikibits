@@ -67,7 +67,8 @@ kitty or iTerm2 graphics. Files are re-read when they change on disk.
 | `[` / `]` | put away or bring back the pages column / the related column, leaving their room to the page (a wide table or diagram); `1` and `3` bring them back too. With the mouse: click `«` at the end of the **Pages** title or `»` at the end of the **Related** title to put that column away, and the mark at that end of the page's title line to bring it back |
 | `j` / `k`, arrows, `PgUp` / `PgDn`, `g` / `G` | move / scroll |
 | `Enter` | open the selected page, link or folder; open the selected image full size. On a folder in the pages column (a click does the same): unfold it and show its page; if it is already unfolded and its page is the one on show, or it has no page, fold it |
-| `n` / `p` | select the next / previous link, image or task on the page |
+| `n` / `p` | select the next / previous link, image, task or hidden part on the page |
+| `z` | show everything the page hides, or hide it all again (`Enter` or a click shows or hides one part: see [Hidden content](#hidden-content)) |
 | `x` | tick or untick the selected task (`Enter` or a click on the checkbox does too) |
 | `v` | toggle between the rendered page and its Markdown source |
 | `/` | find in the page: matches highlight as you type, `Enter`/`Up` step through them |
@@ -313,6 +314,49 @@ same pop-up, without the image being on the page. If images come out the wrong s
 `wikibits --probe` prints what the terminal reports about protocol and cell size. Inside tmux,
 images are drawn with block characters.
 
+## Hidden content
+
+A page can keep part of itself out of sight until it is asked for: spoilers, gore, a long
+aside. Text and images both.
+
+A `<details>` block hides everything after its `<summary>`, which stays on show as the label:
+
+```
+<details>
+<summary>Gore: the injury photo</summary>
+
+![injury](assets/injury.png)
+
+Any Markdown: text, lists, tables, diagrams, more `<details>` blocks.
+
+</details>
+```
+
+It is drawn as `▶ Gore: the injury photo ▒▒▒▒▒▒▒▒▒`. Click the summary, or select it with
+`n`/`p` and press `Enter`, and it becomes `▼ Gore: the injury photo` with the rest under it
+beside a dotted line; the same again hides it. A hidden image is not drawn at all until then.
+The summary takes Markdown too, so it can hold a picture that is always on show (a safe
+thumbnail, say): `<summary>![cover](assets/cover.png =25%) The ending</summary>`, or the same
+as an `<img>` tag. A click on that picture shows or hides the block; `Enter` on it opens it
+full size. Blank lines around the tags are not needed, a block with no `<summary>` is
+labelled "Details", `<details open>` starts shown, and one never closed runs to the end of
+the page. This is plain HTML, so the same page folds the same way on GitHub, in an Azure
+DevOps wiki and in Obsidian.
+
+Within a line, `||the butler did it||` hides those words: blocks stand in for them
+(`▒▒▒ ▒▒▒▒▒▒ ▒▒▒ ▒▒`) until they are clicked or chosen with `n`/`p` and `Enter`, and they then
+show on a grey band that hides them again the same way. The first `||` has text right after
+it and the second has text right before it, in the same paragraph, so `a || b` is left as
+written; bold, links, code and images can be inside. In a table row, where `||` makes a cell
+span, write `\|\|the butler\|\|`.
+
+`z` shows everything on the page at once, and hides it all again. What was shown is
+forgotten when another page is opened (or the page changes); nothing is written to the
+file. A link in hidden text cannot be followed, and `/` does not find what is hidden. The
+wiki search (`s`) does find the page, but its result says only where the match is
+(`▒▒ hidden under: Gore: the injury photo`), never the hidden words; a page with the same
+word somewhere on show quotes that line instead. `v` shows the source, hidden parts and all.
+
 ## Web viewer
 
 `viewer/wikibits-viewer.html` is a read-only viewer for a wiki kept in a GitHub repository:
@@ -320,7 +364,8 @@ one self-contained file, no server or build step. Open it in a browser and paste
 the wiki's folder (`https://github.com/owner/repo/tree/main/wiki`), or open it as
 `wikibits-viewer.html?wiki=<that link>` to go straight there; `#/folder/page` after it opens
 a page. It shows the same three columns (tree, page, outline / links / backlinks) and follows
-the same rules: titles, `[[links]]` (a link to an image opens it over the page), index pages, `.order`, spanning table cells and diaBits
+the same rules: titles, `[[links]]` (a link to an image opens it over the page), index pages, `.order`, spanning table cells, hidden content
+(`<details>` blocks and `||text||`, shown with a click or all at once with `z`) and diaBits
 diagrams, whose labels wrap to the width of the window as they do in the terminal. `s`
 searches, `v` shows the source, `w` the wiki report, `?` the keys.
 
@@ -328,7 +373,8 @@ A private repository needs a fine-grained GitHub token with read-only Contents a
 sent only to `api.github.com`); a token also lifts GitHub's limit of 60 requests an hour for
 anonymous use. Pages are cached in the browser, so reopening an unchanged wiki costs one
 request. "Open a folder on this computer" reads a local wiki folder instead. Raw HTML in pages
-is shown as text, so a wiki cannot run scripts in the viewer.
+is shown as text (`<details>` and `<summary>` aside, which are passed on without their
+attributes), so a wiki cannot run scripts in the viewer.
 
 ## Install
 

@@ -367,6 +367,18 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
         }
+        Some(Item::Spoiler(sp)) => {
+            for &(line, span) in &rendered.spoilers[*sp].spans {
+                if line >= scroll
+                    && let Some(s) = lines
+                        .get_mut(line - scroll)
+                        .and_then(|l| l.spans.get_mut(span))
+                    && s.style != FRAME
+                {
+                    s.style = s.style.add_modifier(Modifier::REVERSED);
+                }
+            }
+        }
         Some(Item::Task(t)) => {
             let slot = &rendered.tasks[*t];
             if slot.line >= scroll
@@ -1146,7 +1158,11 @@ fn draw_help(f: &mut Frame, area: Rect) {
             "scroll sideways when a line is wider than the page",
         ),
         ("g / G", "top / bottom"),
-        ("n / p", "next / previous link, image or task"),
+        ("n / p", "next / previous link, image, task or hidden part"),
+        (
+            "z",
+            "show everything the page hides / hide it again (Enter or a click for one)",
+        ),
         ("x", "tick / untick the selected task (Enter does too)"),
         ("v", "toggle Markdown source / rendered page"),
         ("/", "find in this page (Enter / Up step, Esc closes)"),
