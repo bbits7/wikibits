@@ -1010,7 +1010,17 @@ fn pos_at(lines: &[String], row: Row, col: usize) -> Pos {
 
 /// Put `text` on the system clipboard through `wl-copy`; false if that did not work.
 pub fn clipboard_copy(text: &str) -> bool {
+    wl_copy(&[], text.as_bytes())
+}
+
+/// Put a PNG image on the system clipboard; false if that did not work.
+pub fn clipboard_copy_png(png: &[u8]) -> bool {
+    wl_copy(&["--type", "image/png"], png)
+}
+
+fn wl_copy(args: &[&str], data: &[u8]) -> bool {
     let Ok(mut child) = Command::new("wl-copy")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1019,7 +1029,7 @@ pub fn clipboard_copy(text: &str) -> bool {
         return false;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
+        let _ = stdin.write_all(data);
     }
     child.wait().is_ok_and(|s| s.success())
 }

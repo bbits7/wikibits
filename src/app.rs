@@ -15,7 +15,7 @@ use ratatui_image::protocol::Protocol;
 use ratatui_image::sliced::SlicedProtocol;
 use ratatui_image::{FontSize, Resize};
 
-use crate::editor::{Action, Editor, Pos, clipboard_copy};
+use crate::editor::{Action, Editor, Pos, clipboard_copy, clipboard_copy_png};
 use crate::markdown::{self, ImageSlot, Item, Rendered};
 use crate::wiki::{self, ImageSize, LinkTarget, SearchHit, TreeNode, Wiki};
 
@@ -124,6 +124,7 @@ const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 /// An image opened over the page: zoomed by a scale factor, scrolled in cells.
 pub struct ImagePopup {
     pub name: String,
+    path: PathBuf,
     image: image::DynamicImage,
     pub pixels: (u32, u32),
     /// Screen pixels per image pixel: 1 shows the image at its full size.
@@ -795,6 +796,7 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            path,
             pixels: (image.width(), image.height()),
             image,
             zoom: 1.0,
@@ -934,6 +936,22 @@ impl App {
         self.popup_zoom_to(zoom, anchor);
     }
 
+    /// Put an image file on the clipboard at its full size, whatever size it is shown at.
+    fn copy_image_file(&mut self, path: &Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.status = match png_bytes(path) {
+            Err(err) => format!("Could not copy {name}: {err:#}"),
+            Ok(png) if clipboard_copy_png(&png) => format!("Copied image {name}"),
+            Ok(_) => "Could not reach the clipboard (wl-copy)".into(),
+        };
+    }
+
+    fn copy_popup_image(&mut self) {
+        if let Some(path) = self.popup.as_ref().map(|p| p.path.clone()) {
+            self.copy_image_file(&path);
+        }
+    }
+
     fn popup_key(&mut self, key: KeyEvent) {
         let Some(popup) = &self.popup else { return };
         let page = popup.view.height.max(1) as i32;
@@ -941,6 +959,7 @@ impl App {
         let centre = (popup.view.width / 2, popup.view.height / 2);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.popup = None,
+            KeyCode::Char('y') => self.copy_popup_image(),
             KeyCode::Char('h') | KeyCode::Left => self.popup_scroll(-4, 0),
             KeyCode::Char('l') | KeyCode::Right => self.popup_scroll(4, 0),
             KeyCode::Char('j') | KeyCode::Down => self.popup_scroll(0, 2),
@@ -989,6 +1008,7 @@ impl App {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match mouse.kind {
             MouseEventKind::Down(_) if !outer.contains(at.into()) => self.popup = None,
+            MouseEventKind::Down(MouseButton::Right) => self.copy_popup_image(),
             MouseEventKind::Down(MouseButton::Left) => {
                 let now = std::time::Instant::now();
                 let double = popup
@@ -1281,12 +1301,7 @@ impl App {
         {
             return rendered.items.iter().position(|it| *it == Item::Spoiler(s));
         }
-        if let Some(i) = rendered.images.iter().position(|s| {
-            line >= s.line
-                && line <= s.line + s.height as usize + 1
-                && col + 1 >= s.x
-                && col <= s.x + s.width
-        }) {
+        if let Some(i) = image_index_at(rendered, line, col) {
             return rendered.items.iter().position(|it| *it == Item::Image(i));
         }
         let text_line = rendered.lines.get(line)?;
@@ -2316,6 +2331,17 @@ impl App {
         let last = self.rendered.as_ref()?.lines.len().checked_sub(1)?;
         let line = ((y - body.y) as usize + self.scroll).min(last);
         Some((line, x - body.x + self.hscroll as u16))
+    }
+
+    /// The file of the image drawn at screen cell `(x, y)` of the page, its frame included.
+    fn image_under(&self, x: u16, y: u16) -> Option<PathBuf> {
+        let rendered = self.rendered.as_ref()?;
+        let (line, col) = self.content_pos(x, y)?;
+        // `content_pos` answers with the last line for the empty space below the page.
+        if (y - self.rects.content.y) as usize + self.scroll != line {
+            return None;
+        }
+        image_index_at(rendered, line, col).map(|i| rendered.images[i].path.clone())
     }
 
     /// Select the word on the page under screen cell `(x, y)` and copy it.
@@ -3367,7 +3393,11 @@ impl App {
                     }
                 }
             }
-            MouseEventKind::Down(MouseButton::Right) => self.back(),
+            // On an image a right-click copies it; anywhere else it goes back.
+            MouseEventKind::Down(MouseButton::Right) => match self.image_under(x, y) {
+                Some(path) => self.copy_image_file(&path),
+                None => self.back(),
+            },
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let delta = if mouse.kind == MouseEventKind::ScrollDown {
                     1
@@ -3438,6 +3468,28 @@ impl App {
         }
         true
     }
+}
+
+/// The image on the page covering column `col` of line `line`, its frame included.
+fn image_index_at(rendered: &Rendered, line: usize, col: u16) -> Option<usize> {
+    rendered.images.iter().position(|s| {
+        line >= s.line
+            && line <= s.line + s.height as usize + 1
+            && col + 1 >= s.x
+            && col <= s.x + s.width
+    })
+}
+
+/// An image file as PNG, the format every program can paste: a PNG as it is on disk, any
+/// other kind converted (the first frame of an animation).
+fn png_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let bytes = fs::read(path)?;
+    if image::guess_format(&bytes)? == image::ImageFormat::Png {
+        return Ok(bytes);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::load_from_memory(&bytes)?.write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(png.into_inner())
 }
 
 /// `scroll` moved by `delta` rows, kept within `0..=max`.
@@ -3601,6 +3653,43 @@ impl markdown::Context for RenderCtx<'_> {
 mod tests {
     use super::*;
     use crate::wiki::relative_path;
+
+    #[test]
+    fn images_are_found_under_the_pointer_and_copied_as_png() {
+        let dir = std::env::temp_dir().join(format!("wikibits-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("index.md"), "# Home\n\nText\n\n![a](a.png)\n").unwrap();
+        let img = image::DynamicImage::new_rgb8(60, 60);
+        img.save(dir.join("a.png")).unwrap();
+        img.save(dir.join("b.jpg")).unwrap();
+
+        // A PNG goes as it is, another format is converted, and a broken file is an error.
+        assert_eq!(
+            png_bytes(&dir.join("a.png")).unwrap(),
+            fs::read(dir.join("a.png")).unwrap()
+        );
+        let png = png_bytes(&dir.join("b.jpg")).unwrap();
+        assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+        assert_eq!(image::load_from_memory(&png).unwrap().width(), 60);
+        fs::write(dir.join("c.png"), "no image").unwrap();
+        assert!(png_bytes(&dir.join("c.png")).is_err());
+
+        let mut app = App::new(Wiki::load(&dir).unwrap(), Some(Picker::halfblocks()), None);
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        for _ in 0..2 {
+            terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        }
+        let slot = &app.rendered.as_ref().unwrap().images[0];
+        let body = app.rects.content;
+        let (x, y) = (body.x + slot.x, body.y + slot.line as u16 + 1);
+        let below = body.y + app.rendered.as_ref().unwrap().lines.len() as u16;
+        assert!(app.image_under(x, y).unwrap().ends_with("a.png"));
+        assert!(app.image_under(x, body.y).is_none());
+        assert!(app.image_under(x, below).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_rename_prompt_is_edited_at_the_cursor() {

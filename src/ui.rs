@@ -1075,7 +1075,7 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let hints = match app.focus {
         _ if app.popup.is_some() => {
-            "+/- zoom  f fit  0 full size  h/j/k/l scroll  PgUp/PgDn  g/G  Esc close"
+            "+/- zoom  f fit  0 full size  h/j/k/l scroll  PgUp/PgDn  g/G  y copy  Esc close"
         }
         _ if app.select.as_ref().is_some_and(|s| s.keyboard) => {
             "Select: arrows move  Shift+arrows extend  y copy  Esc done"
@@ -1250,11 +1250,12 @@ fn draw_help(f: &mut Frame, area: Rect) {
             "mouse",
             "drag the image, wheel scrolls, Ctrl+wheel or double-click zooms at the pointer",
         ),
+        ("y  right-click", "copy the image to the clipboard"),
         ("Esc  q  Enter", "close"),
         ("", ""),
         (
             "Mouse",
-            "click to open, wheel to scroll, drag a scroll bar, right-click to go back",
+            "click to open, wheel to scroll, drag a scroll bar, right-click to go back (on an image: copy it)",
         ),
     ];
     let lines: Vec<Line> = text

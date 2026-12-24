@@ -90,7 +90,7 @@ kitty or iTerm2 graphics. Files are re-read when they change on disk.
 
 The mouse works too: click to open, wheel to scroll (over the pages or related column it scrolls
 the list without moving the selection; a sideways wheel or trackpad swipe scrolls a wide page
-sideways), right-click to go back.
+sideways), right-click to go back, or on an image to copy it to the clipboard.
 
 When a column holds more than fits, its right edge turns into a scroll bar: a solid block on
 the border shows how much is on show and where. Press anywhere on that edge to jump there, or
@@ -310,7 +310,11 @@ with `n`/`p` (or click it) and press `Enter` to see it at full size in a pop-up.
 and out around the middle (`f` fits the whole image on the screen, `0` is back to full size);
 `Ctrl`+wheel or a double-click zooms at the pointer. Pan with `h`/`j`/`k`/`l`, the arrows, the
 mouse wheel or by dragging the image; `Esc` closes it. A link to an image file opens the
-same pop-up, without the image being on the page. If images come out the wrong size,
+same pop-up, without the image being on the page.
+
+Right-click an image, on the page or in the pop-up, to copy it to the clipboard (`y` does it in
+the pop-up). It is copied at its full size, whatever size the page shows it at, as a PNG: a
+picture in another format is converted. If images come out the wrong size,
 `wikibits --probe` prints what the terminal reports about protocol and cell size. Inside tmux,
 images are drawn with block characters.
 
