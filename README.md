@@ -253,7 +253,7 @@ is renamed.
 `e` opens the page's Markdown in the middle pane as a plain editor: type to insert, arrows,
 `Home`/`End`, `PgUp`/`PgDn`, `Ctrl+Left/Right` by word, `Shift`+arrows to select, `Ctrl-A`
 select all, `Ctrl-C`/`Ctrl-X`/`Ctrl-V` with the system clipboard (`wl-copy`/`wl-paste`; the
-terminal's own paste works too), `Ctrl-Z`/`Ctrl-Y` undo and redo, `Tab` two spaces, and long
+terminal's own paste works too), `Ctrl-Z` (or `Ctrl-_`)/`Ctrl-Y` undo and redo, `Tab` two spaces, and long
 lines soft-wrap. The wheel scrolls the text without moving the cursor, past it if need be;
 the view comes back to the cursor when it moves or something is typed. Headings, list markers, links and code are coloured. `Enter` on a list item
 starts the next item (numbers count up, task boxes start unticked); `Enter` on an empty item

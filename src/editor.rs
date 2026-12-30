@@ -584,6 +584,8 @@ impl Editor {
             KeyCode::Char('s') if ctrl => return Action::Save,
             KeyCode::Char('z') if ctrl && shift => self.redo(),
             KeyCode::Char('z') if ctrl => self.undo(),
+            // Ctrl+_ (0x1f), which crossterm reads as Ctrl+7: what foot sends for Ctrl+Z here.
+            KeyCode::Char('7' | '_') if ctrl => self.undo(),
             KeyCode::Char('y') if ctrl => self.redo(),
             KeyCode::Char('a') if ctrl => {
                 self.anchor = Some(Pos::default());
@@ -1319,6 +1321,9 @@ mod tests {
         assert_eq!(e.text(), "ab\n", "a typing run undoes as one step");
         e.handle_key(ctrl('y'));
         assert_eq!(e.text(), "abcd\n");
+        e.handle_key(ctrl('7'));
+        assert_eq!(e.text(), "ab\n", "foot's Ctrl+Z arrives as Ctrl+7");
+        e.handle_key(ctrl('y'));
         assert_eq!(e.handle_key(key(KeyCode::Esc)), Action::None);
         assert!(e.confirm);
         assert_eq!(e.handle_key(key(KeyCode::Char('n'))), Action::Discard);
