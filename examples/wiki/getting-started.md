@@ -83,6 +83,7 @@ hidden on the page, and hides it again.
 | `z` | show everything the page hides / hide it again |
 | `b` / `f` | back / forward |
 | `/` | find in this page |
+| `o` | go to a page by its path or title |
 | `s` | search the whole wiki |
 | `e` | edit this page |
 | `?` | all keys |

@@ -27,6 +27,8 @@ pub enum Prompt {
     FindPage,
     /// `s`: search every page of the wiki.
     SearchWiki,
+    /// `o`: type a page's path or title and go to it.
+    GoTo,
     /// A link to a missing page was followed: create it? (`pending_create` holds the id).
     CreatePage,
     /// `N`: type the path of a page to create.
@@ -475,18 +477,13 @@ impl App {
         // page expands the folders above it (see `reveal_in_tree`).
         app.expanded.insert(String::new());
         app.rebuild_tree();
-        let first = start
-            .and_then(|p| match app.wiki.resolve("", &p) {
-                LinkTarget::Page(id) => Some(id),
-                _ => {
-                    app.status = format!("No page named '{p}'");
-                    None
-                }
-            })
-            .or_else(|| app.wiki.landing_page());
-        match first {
+        let asked = start.as_deref().and_then(|p| app.typed_page(p));
+        match asked.clone().or_else(|| app.wiki.landing_page()) {
             Some(id) => app.open(&id, false),
             None => app.status = format!("No .md files in {}", app.wiki.root.display()),
+        }
+        if let (Some(p), None) = (start, asked) {
+            app.status = format!("No page named '{p}'");
         }
         app
     }
@@ -2816,9 +2813,131 @@ impl App {
         let Some(search) = &mut self.search else {
             return;
         };
-        search.hits = self.wiki.search(&search.query);
-        search.sel = 0;
-        search.scroll = 0;
+        let query = search.query.clone();
+        let hits = if self.prompt == Prompt::GoTo {
+            self.goto_hits(&query)
+        } else {
+            self.wiki.search(&query)
+        };
+        if let Some(search) = &mut self.search {
+            search.hits = hits;
+            search.sel = 0;
+            search.scroll = 0;
+        }
+    }
+
+    /// The page a typed path names exactly: an id as `Y` copies it, or anything a link could
+    /// say (a folder, any case, a file name that is unique in the wiki).
+    fn typed_page(&self, typed: &str) -> Option<String> {
+        let typed = typed.trim();
+        if self.wiki.pages.contains_key(typed) {
+            return Some(typed.to_string());
+        }
+        match self
+            .wiki
+            .resolve(self.current.as_deref().unwrap_or(""), typed)
+        {
+            LinkTarget::Page(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The pages a go-to query could mean: the one it names exactly first, then those with
+    /// every typed word in the title or path, titles and paths starting with it first.
+    fn goto_hits(&self, query: &str) -> Vec<SearchHit> {
+        let (page, anchor) = goto_parts(query);
+        if page.is_empty() {
+            // `#heading` alone is a place on this page.
+            let here = self.current.as_ref().filter(|_| anchor.is_some());
+            return here.map(|id| self.goto_hit(id)).into_iter().collect();
+        }
+        let exact = self.typed_page(page);
+        let needle = wiki::lower_chars(page);
+        let words: Vec<Vec<char>> = page.split_whitespace().map(wiki::lower_chars).collect();
+        let mut ids: Vec<(bool, String, &String)> = self
+            .wiki
+            .pages
+            .values()
+            .filter(|p| Some(&p.id) != exact.as_ref())
+            .filter_map(|p| {
+                let id = wiki::lower_chars(&p.id);
+                let title = wiki::lower_chars(&p.title);
+                let found = words.iter().all(|w| {
+                    wiki::contains(&title, w).is_some() || wiki::contains(&id, w).is_some()
+                });
+                let starts = title.starts_with(&needle) || id.starts_with(&needle);
+                found.then(|| (!starts, p.title.to_lowercase(), &p.id))
+            })
+            .collect();
+        ids.sort();
+        exact
+            .iter()
+            .chain(ids.into_iter().map(|(_, _, id)| id))
+            .map(|id| self.goto_hit(id))
+            .collect()
+    }
+
+    fn goto_hit(&self, id: &str) -> SearchHit {
+        SearchHit {
+            id: id.to_string(),
+            title: self.wiki.title(id),
+            in_title: true,
+            snippet: String::new(),
+        }
+    }
+
+    /// Go to the selected page of the go-to list, and to the `#heading` typed after it. With
+    /// no page to go to, offer to create what was typed.
+    fn goto_open(&mut self) {
+        let Some(search) = &self.search else { return };
+        let (page, anchor) = goto_parts(&search.query);
+        let (page, anchor) = (page.to_string(), anchor.map(str::to_string));
+        let hit = search.hits.get(search.sel).map(|hit| hit.id.clone());
+        if hit.is_none() && page.is_empty() {
+            return;
+        }
+        self.search = None;
+        self.prompt = Prompt::None;
+        match hit {
+            Some(id) => self.go_to(&id, anchor.as_deref()),
+            None => self.follow(&LinkTarget::Missing(page)),
+        }
+    }
+
+    /// Open a page, scrolled to a heading or anchor on it if one is given.
+    fn go_to(&mut self, id: &str, anchor: Option<&str>) {
+        let from = self.here();
+        self.open(id, true);
+        if let Some(anchor) = anchor {
+            // A jump within the page is a step too: `b` returns to where it started.
+            if let Some(from) = from.filter(|v| v.id == id) {
+                self.history.push(from);
+            }
+            self.jump_to_anchor(anchor);
+        }
+    }
+
+    /// Put the selected page's path in the go-to prompt, to go on typing after it.
+    fn goto_complete(&mut self) {
+        if let Some(search) = &mut self.search
+            && let Some(hit) = search.hits.get(search.sel)
+        {
+            search.query = hit.id.clone();
+            self.research();
+        }
+    }
+
+    /// Open the prompt of the wiki search or of go-to, with its list of pages.
+    fn start_search(&mut self, prompt: Prompt) {
+        self.prompt = prompt;
+        self.find = None;
+        self.search = Some(Search {
+            query: String::new(),
+            hits: Vec::new(),
+            sel: 0,
+            scroll: 0,
+            view: Rect::default(),
+        });
     }
 
     fn search_move(&mut self, delta: isize) {
@@ -2832,6 +2951,9 @@ impl App {
 
     /// Open the selected search result and find the query in it.
     fn search_open(&mut self) {
+        if self.prompt == Prompt::GoTo {
+            return self.goto_open();
+        }
         let Some(search) = &self.search else { return };
         let Some(hit) = search.hits.get(search.sel) else {
             return;
@@ -2977,20 +3099,25 @@ impl App {
                 }
                 self.refind(true);
             }
-            (Prompt::SearchWiki, KeyCode::Enter) => self.search_open(),
-            (Prompt::SearchWiki, KeyCode::Down) => self.search_move(1),
-            (Prompt::SearchWiki, KeyCode::Up) => self.search_move(-1),
-            (Prompt::SearchWiki, KeyCode::Char('j' | 'n')) if ctrl => self.search_move(1),
-            (Prompt::SearchWiki, KeyCode::Char('k' | 'p')) if ctrl => self.search_move(-1),
-            (Prompt::SearchWiki, KeyCode::PageDown) => self.search_move(10),
-            (Prompt::SearchWiki, KeyCode::PageUp) => self.search_move(-10),
-            (Prompt::SearchWiki, KeyCode::Backspace) => {
+            (Prompt::GoTo, KeyCode::Tab) => self.goto_complete(),
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::Enter) => self.search_open(),
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::Down) => self.search_move(1),
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::Up) => self.search_move(-1),
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::Char('j' | 'n')) if ctrl => {
+                self.search_move(1)
+            }
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::Char('k' | 'p')) if ctrl => {
+                self.search_move(-1)
+            }
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::PageDown) => self.search_move(10),
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::PageUp) => self.search_move(-10),
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::Backspace) => {
                 if let Some(search) = &mut self.search {
                     search.query.pop();
                 }
                 self.research();
             }
-            (Prompt::SearchWiki, KeyCode::Char(c)) if !ctrl => {
+            (Prompt::SearchWiki | Prompt::GoTo, KeyCode::Char(c)) if !ctrl => {
                 if let Some(search) = &mut self.search {
                     search.query.push(c);
                 }
@@ -3087,17 +3214,8 @@ impl App {
             KeyCode::Char('Y') => self.copy_page_id(),
             KeyCode::Char('V') => self.start_keyboard_select(),
             KeyCode::Esc if self.select.is_some() => self.select = None,
-            KeyCode::Char('s') => {
-                self.prompt = Prompt::SearchWiki;
-                self.find = None;
-                self.search = Some(Search {
-                    query: String::new(),
-                    hits: Vec::new(),
-                    sel: 0,
-                    scroll: 0,
-                    view: Rect::default(),
-                });
-            }
+            KeyCode::Char('s') => self.start_search(Prompt::SearchWiki),
+            KeyCode::Char('o') => self.start_search(Prompt::GoTo),
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('c') if ctrl && self.select.is_some() => {
                 self.copy_selection();
@@ -3468,6 +3586,21 @@ impl App {
         }
         true
     }
+}
+
+/// A go-to query as the page and the heading after `#`. A pasted `[[page#heading|label]]` is
+/// taken for what it links to.
+fn goto_parts(query: &str) -> (&str, Option<&str>) {
+    let query = query.trim();
+    let query = match query.strip_prefix("[[") {
+        Some(link) => link.split(['|', ']']).next().unwrap_or(link),
+        None => query,
+    };
+    let (page, anchor) = match query.split_once('#') {
+        Some((page, anchor)) => (page, Some(anchor.trim())),
+        None => (query, None),
+    };
+    (page.trim(), anchor.filter(|a| !a.is_empty()))
 }
 
 /// The image on the page covering column `col` of line `line`, its frame included.
@@ -3912,6 +4045,69 @@ mod tests {
         assert!(!app.hide_tree && app.hide_related);
         click(&mut app, "«", 1);
         assert!(!app.hide_tree && !app.hide_related);
+    }
+
+    #[test]
+    fn going_to_a_page_by_its_path_or_title() {
+        let mut app = app_with(
+            &[
+                ("index", "# Home"),
+                ("apples", "# Green apples"),
+                ("apples-pie", "# Pie\n\none\n\n## Crust\n\ntwo"),
+                ("zebra", "# Apples in stripes"),
+            ],
+            "goto",
+        );
+        fn go(app: &mut App, typed: &str, last: KeyCode) {
+            app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+            for c in typed.chars() {
+                app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            app.handle_key(KeyEvent::new(last, KeyModifiers::NONE));
+        }
+        let current = |app: &App| app.current.clone().unwrap();
+
+        // The page named exactly comes before those that only start with what was typed.
+        go(&mut app, "APPLES", KeyCode::Down);
+        let ids: Vec<&str> = app
+            .search
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(ids, ["apples", "zebra", "apples-pie"]);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(current(&app), "zebra");
+        assert!(app.prompt == Prompt::None && app.find.is_none());
+        app.back();
+        assert_eq!(current(&app), "index");
+
+        // Words of the title, and an index page by the path `Y` copies.
+        go(&mut app, "apples green", KeyCode::Enter);
+        assert_eq!(current(&app), "apples");
+        go(&mut app, "index", KeyCode::Enter);
+        assert_eq!(current(&app), "index");
+
+        // A pasted link, with its heading.
+        go(&mut app, "", KeyCode::Enter);
+        assert!(app.prompt == Prompt::GoTo, "nothing typed, nowhere to go");
+        app.handle_paste("[[apples-pie#nowhere|the crust]]");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(current(&app), "apples-pie");
+        assert!(app.status.contains("nowhere"), "{}", app.status);
+        go(&mut app, "#crust", KeyCode::Enter);
+        assert_eq!(current(&app), "apples-pie");
+        assert!(app.status.is_empty(), "{}", app.status);
+
+        // Tab completes the path; a page that is not there can be created.
+        go(&mut app, "stripes", KeyCode::Tab);
+        assert_eq!(app.search.as_ref().unwrap().query, "zebra");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        go(&mut app, "pears", KeyCode::Enter);
+        assert!(app.prompt == Prompt::CreatePage);
+        assert_eq!(app.pending_create.as_deref(), Some("pears"));
     }
 
     #[test]

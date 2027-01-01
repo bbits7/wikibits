@@ -72,6 +72,7 @@ kitty or iTerm2 graphics. Files are re-read when they change on disk.
 | `x` | tick or untick the selected task (`Enter` or a click on the checkbox does too) |
 | `v` | toggle between the rendered page and its Markdown source |
 | `/` | find in the page: matches highlight as you type, `Enter`/`Up` step through them |
+| `o` | go to a page: type (or paste) its path, a `[[link]]` or part of its title and press `Enter`. An exact path or file name comes first in the list, `↑`/`↓` choose another, `Tab` completes the path, `#heading` after it lands on that heading, and a page that is not there can be created |
 | `s` | search the wiki (all words must match): live list of pages, `Enter` opens one at the match |
 | `e` | edit the page in place; `N` creates a new page by path (prefilled with the current folder); `C` creates a child of the current page; `Enter` on a missing link offers to create it |
 | `R` / `D` | rename (move) the page, updating links to it everywhere / move it to `.trash/`, after confirmation |

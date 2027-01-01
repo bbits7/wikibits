@@ -869,8 +869,14 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
         width,
         height: (rows + 2).min(area.height),
     };
+    let goto = app.prompt == Prompt::GoTo;
     let title = if search.query.trim().is_empty() {
-        " Search the wiki ".to_string()
+        let title = if goto {
+            " Go to a page "
+        } else {
+            " Search the wiki "
+        };
+        title.to_string()
     } else {
         format!(
             " {} page{} for \"{}\" ",
@@ -893,7 +899,13 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     if search.hits.is_empty() {
         let msg = if search.query.trim().is_empty() {
-            "Type to search page titles and text."
+            if goto {
+                "Type a page's path or title."
+            } else {
+                "Type to search page titles and text."
+            }
+        } else if goto {
+            "No page matches. Enter offers to create it."
         } else {
             "No page matches."
         };
@@ -1052,7 +1064,11 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
                 ("Find in page: ", query.to_string(), extra)
             }
             _ => (
-                "Search wiki: ",
+                if app.prompt == Prompt::GoTo {
+                    "Go to page: "
+                } else {
+                    "Search wiki: "
+                },
                 app.search
                     .as_ref()
                     .map(|s| s.query.clone())
@@ -1066,7 +1082,11 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
             Span::styled("▏", Style::new().fg(ACCENT)),
             Span::styled(extra, Style::new().add_modifier(Modifier::DIM)),
             Span::styled(
-                "   Enter next  Up previous  Esc close",
+                if app.prompt == Prompt::GoTo {
+                    "   Enter open  ↑/↓ choose  Tab complete  #heading  Esc close"
+                } else {
+                    "   Enter next  Up previous  Esc close"
+                },
                 Style::new().add_modifier(Modifier::DIM),
             ),
         ]);
@@ -1125,6 +1145,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("b  Backspace", "back"),
         ("f", "forward"),
         ("H", "home page"),
+        (
+            "o",
+            "go to a page: type its path or title (Enter opens, Tab completes, #heading works)",
+        ),
         ("r", "reload the wiki folder"),
         ("?", "this help"),
         ("q", "quit"),
